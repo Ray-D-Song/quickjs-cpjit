@@ -1,0 +1,49 @@
+name: benchmark
+
+on:
+  pull_request:
+    paths:
+      - 'quickjs.c'
+      - 'quickjs.h'
+      - 'qjs_jit*.h'
+      - 'qjs_jit*.c'
+      - 'qjs_stencils_*.h'
+      - 'benchmarks/**'
+      - 'scripts/bench_report.py'
+      - '.github/workflows/benchmark.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'quickjs.c'
+      - 'quickjs.h'
+      - 'qjs_jit*.h'
+      - 'qjs_jit*.c'
+      - 'qjs_stencils_*.h'
+      - 'benchmarks/**'
+      - 'scripts/bench_report.py'
+      - '.github/workflows/benchmark.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Release qjs
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target qjs_exe -j$(nproc)
+      - name: Run Performance Comparison (QJS_CPJIT=0 vs ic vs 1)
+        run: |
+          python3 scripts/bench_report.py --qjs ./build/qjs --output bench_report.md
+          cat bench_report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Report Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report-linux-x86_64
+          path: bench_report.md
