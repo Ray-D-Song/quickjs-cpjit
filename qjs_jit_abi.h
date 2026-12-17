@@ -25,13 +25,15 @@ typedef struct QjsJitVal {
 #define QJS_TAG_EXCEPTION   6
 #define QJS_TAG_FLOAT64     8
 
-#define QJS_CLASS_ARRAY         2
-#define QJS_CLASS_UINT8_ARRAY   24
-#define QJS_CLASS_INT32_ARRAY   27
-#define QJS_CLASS_FLOAT32_ARRAY 32
-#define QJS_CLASS_FLOAT64_ARRAY 33
+#define QJS_CLASS_ARRAY             2
+#define QJS_CLASS_BYTECODE_FUNCTION 13
+#define QJS_CLASS_UINT8_ARRAY       24
+#define QJS_CLASS_INT32_ARRAY       27
+#define QJS_CLASS_FLOAT32_ARRAY     32
+#define QJS_CLASS_FLOAT64_ARRAY     33
 
-/* Verified via _Static_assert in quickjs.c */
+/* Verified via _Static_assert in qjs_jit.h */
+#define QJS_OFF_SF_CUR_FUNC     8
 #define QJS_OFF_SF_CUR_PC       48
 #define QJS_OFF_SF_CUR_SP       64
 #define QJS_OFF_SF_JIT_RET      80
@@ -47,8 +49,19 @@ typedef struct QjsJitVal {
 #define QJS_OFF_OBJ_CLASS_ID    18  /* uint16_t class_id */
 #define QJS_OFF_OBJ_SHAPE       24  /* JSShape *shape */
 #define QJS_OFF_OBJ_PROP        32  /* JSProperty *prop */
+#define QJS_OFF_OBJ_FUNC_BC     48  /* u.func.function_bytecode */
 #define QJS_OFF_OBJ_ARRAY_PTR   56  /* u.array.u.ptr */
 #define QJS_OFF_OBJ_ARRAY_COUNT 64  /* u.array.count */
+
+#define QJS_OFF_BC_ARG_COUNT    56  /* uint16_t arg_count */
+#define QJS_OFF_BC_REALM        72  /* JSContext *realm */
+#define QJS_OFF_BC_CPOOL        80  /* JSValue *cpool */
+#define QJS_OFF_BC_JIT_ENTRY    152 /* void *jit_entry */
+#define QJS_OFF_BC_JIT_FLAGS    171 /* uint8_t jit_flags */
+
+#define QJS_JIT_FLAG_FAST_CALL      (1u << 0)
+#define QJS_JIT_FLAG_NEEDS_OBJ_THIS (1u << 1)
+#define QJS_JIT_FLAG_LEAF_CALL      (1u << 2)
 
 #define QJS_OFF_SHAPE_ID        16  /* uint64_t shape_id */
 

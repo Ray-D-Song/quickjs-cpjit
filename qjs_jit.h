@@ -28,6 +28,8 @@
 _Static_assert((int)offsetof(JSMallocBlockHeader, ref_count) - (int)offsetof(JSMallocBlockHeader, user_data) == QJS_OFF_REF_COUNT, "JSMallocBlockHeader.ref_count offset mismatch");
 _Static_assert(sizeof(JSValue) == sizeof(QjsJitVal), "JSValue size mismatch");
 _Static_assert(sizeof(QjsInlineCache) == sizeof(QjsJitIc), "QjsInlineCache size mismatch");
+_Static_assert(sizeof(JSStackFrame) <= 128, "JSStackFrame exceeds mini_sf size");
+_Static_assert(offsetof(JSStackFrame, cur_func) == QJS_OFF_SF_CUR_FUNC, "JSStackFrame.cur_func offset mismatch");
 _Static_assert(offsetof(JSStackFrame, cur_pc) == QJS_OFF_SF_CUR_PC, "JSStackFrame.cur_pc offset mismatch");
 _Static_assert(offsetof(JSStackFrame, cur_sp) == QJS_OFF_SF_CUR_SP, "JSStackFrame.cur_sp offset mismatch");
 _Static_assert(offsetof(JSStackFrame, jit_ret) == QJS_OFF_SF_JIT_RET, "JSStackFrame.jit_ret offset mismatch");
@@ -37,6 +39,13 @@ _Static_assert(offsetof(JSVarRef, pvalue) == QJS_OFF_VR_PVALUE, "JSVarRef.pvalue
 _Static_assert(offsetof(JSObject, class_id) == QJS_OFF_OBJ_CLASS_ID, "JSObject.class_id offset mismatch");
 _Static_assert(offsetof(JSObject, shape) == QJS_OFF_OBJ_SHAPE, "JSObject.shape offset mismatch");
 _Static_assert(offsetof(JSObject, prop) == QJS_OFF_OBJ_PROP, "JSObject.prop offset mismatch");
+_Static_assert(offsetof(JSObject, u.func.function_bytecode) == QJS_OFF_OBJ_FUNC_BC, "JSObject.u.func.function_bytecode offset mismatch");
+_Static_assert(offsetof(JSFunctionBytecode, arg_count) == QJS_OFF_BC_ARG_COUNT, "JSFunctionBytecode.arg_count offset mismatch");
+_Static_assert(offsetof(JSFunctionBytecode, realm) == QJS_OFF_BC_REALM, "JSFunctionBytecode.realm offset mismatch");
+_Static_assert(offsetof(JSFunctionBytecode, cpool) == QJS_OFF_BC_CPOOL, "JSFunctionBytecode.cpool offset mismatch");
+_Static_assert(offsetof(JSFunctionBytecode, jit_entry) == QJS_OFF_BC_JIT_ENTRY, "JSFunctionBytecode.jit_entry offset mismatch");
+_Static_assert(offsetof(JSFunctionBytecode, jit_flags) == QJS_OFF_BC_JIT_FLAGS, "JSFunctionBytecode.jit_flags offset mismatch");
+_Static_assert(JS_CLASS_BYTECODE_FUNCTION == QJS_CLASS_BYTECODE_FUNCTION, "JS_CLASS_BYTECODE_FUNCTION mismatch");
 _Static_assert(offsetof(JSObject, u.array.u.ptr) == QJS_OFF_OBJ_ARRAY_PTR, "JSObject.u.array.u.ptr offset mismatch");
 _Static_assert(offsetof(JSObject, u.array.count) == QJS_OFF_OBJ_ARRAY_COUNT, "JSObject.u.array.count offset mismatch");
 _Static_assert(offsetof(JSShape, shape_id) == QJS_OFF_SHAPE_ID, "JSShape.shape_id offset mismatch");
@@ -49,8 +58,6 @@ _Static_assert(JS_CLASS_FLOAT64_ARRAY == QJS_CLASS_FLOAT64_ARRAY, "JS_CLASS_FLOA
 #define QJS_JIT_SLAB_SIZE       (256u * 1024u)
 #define QJS_JIT_MAX_CODE_BYTES  (16u * 1024u * 1024u)
 #define QJS_JIT_CALL_THRESHOLD  16
-#define QJS_JIT_FLAG_FAST_CALL      (1u << 0)
-#define QJS_JIT_FLAG_NEEDS_OBJ_THIS (1u << 1)
 
 typedef struct QjsJitSlab {
     struct QjsJitSlab *next;
@@ -1283,18 +1290,21 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
         p->imm32_0 = (int32_t)(op - OP_call0);
         p->imm32_1 = (int32_t)p->next_pc_off;
         p->helper_0 = (void *)qjs_jit_h_call;
+        p->helper_1 = (void *)qjs_jit_h_free_value;
         return;
     case OP_call:
         p->desc = &desc_stencil_call;
         p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
         p->imm32_1 = (int32_t)p->next_pc_off;
         p->helper_0 = (void *)qjs_jit_h_call;
+        p->helper_1 = (void *)qjs_jit_h_free_value;
         return;
     case OP_call_method:
         p->desc = &desc_stencil_call_method;
         p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
         p->imm32_1 = (int32_t)p->next_pc_off;
         p->helper_0 = (void *)qjs_jit_h_call_method;
+        p->helper_1 = (void *)qjs_jit_h_free_value;
         return;
     case OP_tail_call:
         p->desc = &desc_stencil_tail_call;
@@ -2375,10 +2385,11 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
         cur_off += pl->emit_len;
     }
 
-    /* Validate all branch targets & check fast-call eligibility */
+    /* Validate all branch targets & check fast-call / leaf-call eligibility */
     bool can_fast_call = (b->func_kind == JS_FUNC_NORMAL &&
                           b->var_ref_count == 0 &&
                           (b->var_count + b->stack_size) <= 32);
+    bool can_leaf_call = (can_fast_call && b->var_count == 0 && b->stack_size <= 8);
     bool needs_obj_this = false;
     for (int i = 0; i < n_plans; i++) {
         const QjsStencilDesc *d = plans[i].desc;
@@ -2398,12 +2409,28 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
                 d == &desc_stencil_dec || d == &desc_stencil_dec_s1 ||
                 d == &desc_stencil_post_inc || d == &desc_stencil_post_dec) {
                 can_fast_call = false;
+                can_leaf_call = false;
             } else if (d == &desc_stencil_push_this || d == &desc_stencil_push_this_tos ||
                        d == &desc_stencil_push_this_get_field || d == &desc_stencil_push_this_get_field_tos ||
                        d == &desc_stencil_push_this_get_field_s1 || d == &desc_stencil_push_this_get_field2 ||
                        d == &desc_stencil_push_this_get_field_mono || d == &desc_stencil_push_this_get_field_mono_tos ||
                        d == &desc_stencil_push_this_get_field_mono_s1) {
                 needs_obj_this = true;
+            }
+        }
+        if (can_leaf_call) {
+            if (d == &desc_stencil_call || d == &desc_stencil_call_tos ||
+                d == &desc_stencil_call_method || d == &desc_stencil_call_method_tos ||
+                d == &desc_stencil_tail_call || d == &desc_stencil_tail_call_method ||
+                d == &desc_stencil_call_constructor || d == &desc_stencil_goto_back ||
+                d == &desc_stencil_get_var_ref || d == &desc_stencil_get_var_ref_tos ||
+                d == &desc_stencil_put_var_ref || d == &desc_stencil_put_var_ref_s1 ||
+                d == &desc_stencil_set_var_ref || d == &desc_stencil_fclosure ||
+                d == &desc_stencil_special_object || d == &desc_stencil_get_var ||
+                d == &desc_stencil_put_var || d == &desc_stencil_object ||
+                d == &desc_stencil_array_from || d == &desc_stencil_define_field ||
+                d == &desc_stencil_define_field_s1 || d == &desc_stencil_regexp) {
+                can_leaf_call = false;
             }
         }
     }
@@ -2502,6 +2529,8 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     b->jit_flags = 0;
     if (can_fast_call) {
         b->jit_flags |= QJS_JIT_FLAG_FAST_CALL;
+        if (can_leaf_call)
+            b->jit_flags |= QJS_JIT_FLAG_LEAF_CALL;
         if (needs_obj_this)
             b->jit_flags |= QJS_JIT_FLAG_NEEDS_OBJ_THIS;
     }
