@@ -81,5 +81,5 @@ jobs:
             TAG="v0.18.0-cpjit.1"
           fi
           chmod +x artifacts/qjs-linux-x86_64 artifacts/qjs-darwin-arm64 artifacts/qjs-darwin-x86_64
-          gh release create "$TAG" artifacts/* --title "quickjs-cpjit $TAG" --generate-notes || \
-          gh release upload "$TAG" artifacts/* --clobber
+          gh release create "$TAG" artifacts/* --repo "${{ github.repository }}" --title "quickjs-cpjit $TAG" --generate-notes || \
+          gh release upload "$TAG" artifacts/* --repo "${{ github.repository }}" --clobber
