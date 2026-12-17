@@ -1,0 +1,85 @@
+name: release
+
+permissions:
+  contents: write
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release (Linux x86_64)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target qjs_exe -j
+          cp build/qjs qjs-linux-x86_64
+          strip qjs-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qjs-linux-x86_64
+          path: qjs-linux-x86_64
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release (macOS ARM64 & x86_64)
+        run: |
+          cmake -B build-arm64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build-arm64 --target qjs_exe -j
+          cp build-arm64/qjs qjs-darwin-arm64
+          strip qjs-darwin-arm64
+
+          cmake -B build-x86_64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64
+          cmake --build build-x86_64 --target qjs_exe -j
+          cp build-x86_64/qjs qjs-darwin-x86_64
+          strip qjs-darwin-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qjs-darwin-arm64
+          path: qjs-darwin-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qjs-darwin-x86_64
+          path: qjs-darwin-x86_64
+
+  build-windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release (Windows x86_64)
+        shell: pwsh
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --target qjs_exe --parallel
+          Copy-Item build\Release\qjs.exe qjs-windows-x86_64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qjs-windows-x86_64.exe
+          path: qjs-windows-x86_64.exe
+
+  publish:
+    needs: [build-linux-x86_64, build-macos, build-windows-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            TAG="v0.18.0-cpjit.1"
+          fi
+          chmod +x artifacts/qjs-linux-x86_64 artifacts/qjs-darwin-arm64 artifacts/qjs-darwin-x86_64
+          gh release create "$TAG" artifacts/* --title "quickjs-cpjit $TAG" --generate-notes || \
+          gh release upload "$TAG" artifacts/* --clobber
