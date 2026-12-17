@@ -101,6 +101,9 @@ typedef int (*NewObjFn)(void *ctx, QjsJitVal *sp);
 typedef int (*PollIntFn)(void *ctx);
 typedef int (*LocSlowFn)(void *ctx, void *sf, QjsJitVal *vars, uint32_t idx, uint32_t pc_off);
 typedef int (*AddLocSlowFn)(void *ctx, void *sf, QjsJitVal *sp, uint32_t idx, uint32_t pc_off);
+typedef int (*AtomOpFn)(void *ctx, void *sf, QjsJitVal *sp, uint32_t imm);
+typedef int (*ZeroArgOpFn)(void *ctx, QjsJitVal *sp);
+typedef int (*RefErrFn)(void *ctx, void *sf, uint32_t pc_off);
 
 ALWAYS_INLINE void dup_val_inline(QjsJitVal v) {
     if (v.tag < 0) {
@@ -195,8 +198,9 @@ int64_t STENCIL_CC stencil_set_loc_uninit(STENCIL_ARGS) {
 int64_t STENCIL_CC stencil_get_loc_check(STENCIL_ARGS) {
     QjsJitVal v = vars[(uint32_t)imm32_0()];
     if (UNLIKELY(v.tag == 4)) {
+        HELPER_0(RefErrFn)(ctx, sf, (uint32_t)imm32_1());
         SF_CUR_SP(sf) = sp;
-        return (int64_t)(uint32_t)imm32_1() + 1;
+        return -1;
     }
     dup_val_inline(v);
     sp[0] = v;
@@ -208,8 +212,9 @@ int64_t STENCIL_CC stencil_put_loc_check(STENCIL_ARGS) {
     uint32_t idx = (uint32_t)imm32_0();
     QjsJitVal old = vars[idx];
     if (UNLIKELY(old.tag == 4)) {
+        HELPER_1(RefErrFn)(ctx, sf, (uint32_t)imm32_1());
         SF_CUR_SP(sf) = sp;
-        return (int64_t)(uint32_t)imm32_1() + 1;
+        return -1;
     }
     vars[idx] = sp[-1];
     sp--;
@@ -1395,6 +1400,116 @@ int64_t STENCIL_CC stencil_call_constructor(STENCIL_ARGS) {
         return -1;
     }
     sp -= (argc + 1);
+    NEXT();
+}
+
+/* ==================== Top-Bailout Elimination Stencils ==================== */
+
+int64_t STENCIL_CC stencil_array_from(STENCIL_ARGS) {
+    uint32_t count = (uint32_t)imm32_0();
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, count) < 0)) {
+        SF_CUR_SP(sf) = sp - count;
+        return -1;
+    }
+    sp = sp - count + 1;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_define_field(STENCIL_ARGS) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp - 1;
+        return -1;
+    }
+    sp--;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_push_atom_value(STENCIL_ARGS) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_push_empty_string(STENCIL_ARGS) {
+    HELPER_0(ZeroArgOpFn)(ctx, sp);
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_fclosure(STENCIL_ARGS) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_regexp(STENCIL_ARGS) {
+    if (UNLIKELY(HELPER_0(ZeroArgOpFn)(ctx, sp) < 0)) {
+        SF_CUR_SP(sf) = sp - 2;
+        return -1;
+    }
+    sp--;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_special_object(STENCIL_ARGS) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    sp++;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_get_loc_check_tos(STENCIL_ARGS) {
+    QjsJitVal v = vars[(uint32_t)imm32_0()];
+    if (UNLIKELY(v.tag == 4)) {
+        HELPER_0(RefErrFn)(ctx, sf, (uint32_t)imm32_1());
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    dup_val_inline(v);
+    NEXT_TOS(v);
+}
+
+int64_t STENCIL_CC stencil_get_loc_check_s1(STENCIL_ARGS) {
+    FLUSH_TOS();
+    QjsJitVal v = vars[(uint32_t)imm32_0()];
+    if (UNLIKELY(v.tag == 4)) {
+        HELPER_0(RefErrFn)(ctx, sf, (uint32_t)imm32_1());
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    dup_val_inline(v);
+    NEXT_TOS(v);
+}
+
+int64_t STENCIL_CC stencil_put_loc_check_s1(STENCIL_ARGS) {
+    uint32_t idx = (uint32_t)imm32_0();
+    QjsJitVal old = vars[idx];
+    if (UNLIKELY(old.tag == 4)) {
+        FLUSH_TOS();
+        HELPER_1(RefErrFn)(ctx, sf, (uint32_t)imm32_1());
+        SF_CUR_SP(sf) = sp;
+        return -1;
+    }
+    vars[idx] = TOS_VAL();
+    free_val_inline(ctx, old, HELPER_0(FreeValFn));
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_define_field_s1(STENCIL_ARGS) {
+    FLUSH_TOS();
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
+        SF_CUR_SP(sf) = sp - 1;
+        return -1;
+    }
+    sp--;
     NEXT();
 }
 
