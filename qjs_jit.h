@@ -1220,18 +1220,39 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
     case OP_put_field: {
         if (b->ic_table && b->ic_pc_map && b->ic_pc_map[pos] != 0) {
             QjsInlineCache *ic = &b->ic_table[b->ic_pc_map[pos] - 1];
+            bool is_mono = (ic->entries[0].shape_id != 0 &&
+                            ic->entries[0].proto_epoch == 0 &&
+                            ic->entries[1].shape_id == 0);
             p->helper_1 = (void *)qjs_jit_h_free_value;
-            p->imm64_0 = (uint64_t)(uintptr_t)ic;
-            p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
             if (op == OP_get_field) {
-                p->desc = &desc_stencil_get_field;
                 p->helper_0 = (void *)qjs_jit_h_get_field_slow;
+                if (is_mono) {
+                    p->desc = &desc_stencil_get_field_mono;
+                    p->imm32_0 = (int32_t)ic->entries[0].prop_idx;
+                    p->imm64_0 = ic->entries[0].shape_id;
+                    p->imm64_1 = (uint64_t)(uintptr_t)ic;
+                } else {
+                    p->desc = &desc_stencil_get_field;
+                    p->imm64_0 = (uint64_t)(uintptr_t)ic;
+                    p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
+                }
             } else if (op == OP_get_field2) {
                 p->desc = &desc_stencil_get_field2;
                 p->helper_0 = (void *)qjs_jit_h_get_field2_slow;
+                p->imm64_0 = (uint64_t)(uintptr_t)ic;
+                p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
             } else {
-                p->desc = &desc_stencil_put_field;
                 p->helper_0 = (void *)qjs_jit_h_put_field_slow;
+                if (is_mono) {
+                    p->desc = &desc_stencil_put_field_mono;
+                    p->imm32_0 = (int32_t)ic->entries[0].prop_idx;
+                    p->imm64_0 = ic->entries[0].shape_id;
+                    p->imm64_1 = (uint64_t)(uintptr_t)ic;
+                } else {
+                    p->desc = &desc_stencil_put_field;
+                    p->imm64_0 = (uint64_t)(uintptr_t)ic;
+                    p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
+                }
             }
             return;
         }
@@ -1529,14 +1550,23 @@ static uint32_t qjs_jit_try_fuse(JSRuntime *rt, JSFunctionBytecode *b,
         p->next_pc_off = end2;
         p->target_pc = -1;
         p->imm32_0 = (int32_t)pos;
-        p->imm64_0 = (uint64_t)(uintptr_t)ic;
-        p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
         if (op2 == OP_get_field) {
-            p->desc = &desc_stencil_push_this_get_field;
             p->helper_0 = (void *)qjs_jit_h_get_field_slow;
+            if (ic->entries[0].shape_id != 0 && ic->entries[0].proto_epoch == 0 && ic->entries[1].shape_id == 0) {
+                p->desc = &desc_stencil_push_this_get_field_mono;
+                p->imm32_1 = (int32_t)ic->entries[0].prop_idx;
+                p->imm64_0 = ic->entries[0].shape_id;
+                p->imm64_1 = (uint64_t)(uintptr_t)ic;
+            } else {
+                p->desc = &desc_stencil_push_this_get_field;
+                p->imm64_0 = (uint64_t)(uintptr_t)ic;
+                p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
+            }
         } else {
             p->desc = &desc_stencil_push_this_get_field2;
             p->helper_0 = (void *)qjs_jit_h_get_field2_slow;
+            p->imm64_0 = (uint64_t)(uintptr_t)ic;
+            p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
         }
         return end2 - pos;
     }
@@ -1551,14 +1581,23 @@ static uint32_t qjs_jit_try_fuse(JSRuntime *rt, JSFunctionBytecode *b,
             p->next_pc_off = end2;
             p->target_pc = -1;
             p->imm32_0 = idx1;
-            p->imm64_0 = (uint64_t)(uintptr_t)ic;
-            p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
             if (op2 == OP_get_field) {
-                p->desc = &desc_stencil_get_loc_get_field;
                 p->helper_0 = (void *)qjs_jit_h_get_field_slow;
+                if (ic->entries[0].shape_id != 0 && ic->entries[0].proto_epoch == 0 && ic->entries[1].shape_id == 0) {
+                    p->desc = &desc_stencil_get_loc_get_field_mono;
+                    p->imm32_1 = (int32_t)ic->entries[0].prop_idx;
+                    p->imm64_0 = ic->entries[0].shape_id;
+                    p->imm64_1 = (uint64_t)(uintptr_t)ic;
+                } else {
+                    p->desc = &desc_stencil_get_loc_get_field;
+                    p->imm64_0 = (uint64_t)(uintptr_t)ic;
+                    p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
+                }
             } else {
                 p->desc = &desc_stencil_get_loc_get_field2;
                 p->helper_0 = (void *)qjs_jit_h_get_field2_slow;
+                p->imm64_0 = (uint64_t)(uintptr_t)ic;
+                p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
             }
             return end2 - pos;
         }
@@ -1700,7 +1739,9 @@ static const QjsStencilDesc *qjs_jit_tos_s0_to_s1(const QjsStencilDesc *d)
     if (d == &desc_stencil_push_this) return &desc_stencil_push_this_tos;
     if (d == &desc_stencil_get_var_ref) return &desc_stencil_get_var_ref_tos;
     if (d == &desc_stencil_push_this_get_field) return &desc_stencil_push_this_get_field_tos;
+    if (d == &desc_stencil_push_this_get_field_mono) return &desc_stencil_push_this_get_field_mono_tos;
     if (d == &desc_stencil_get_loc_get_field) return &desc_stencil_get_loc_get_field_tos;
+    if (d == &desc_stencil_get_loc_get_field_mono) return &desc_stencil_get_loc_get_field_mono_tos;
     if (d == &desc_stencil_get_arg_get_field) return &desc_stencil_get_arg_get_field_tos;
     if (d == &desc_stencil_get_loc_get_length) return &desc_stencil_get_loc_get_length_tos;
     if (d == &desc_stencil_get_arg_get_length) return &desc_stencil_get_arg_get_length_tos;
@@ -1721,7 +1762,9 @@ static const QjsStencilDesc *qjs_jit_tos_s1_to_s1(const QjsStencilDesc *d)
     if (d == &desc_stencil_get_loc_check) return &desc_stencil_get_loc_check_s1;
     if (d == &desc_stencil_get_arg) return &desc_stencil_get_arg_s1;
     if (d == &desc_stencil_get_loc_get_field) return &desc_stencil_get_loc_get_field_s1;
+    if (d == &desc_stencil_get_loc_get_field_mono) return &desc_stencil_get_loc_get_field_mono_s1;
     if (d == &desc_stencil_push_this_get_field) return &desc_stencil_push_this_get_field_s1;
+    if (d == &desc_stencil_push_this_get_field_mono) return &desc_stencil_push_this_get_field_mono_s1;
     if (d == &desc_stencil_get_loc_get_length) return &desc_stencil_get_loc_get_length_s1;
     if (d == &desc_stencil_get_arg_get_length) return &desc_stencil_get_arg_get_length_s1;
     if (d == &desc_stencil_get_loc_get_loc_get_array_el) return &desc_stencil_get_loc_get_loc_get_array_el_s1;
@@ -1741,6 +1784,7 @@ static const QjsStencilDesc *qjs_jit_tos_s1_to_s1(const QjsStencilDesc *d)
     if (d == &desc_stencil_push_i32_and) return &desc_stencil_push_i32_and_s1;
     if (d == &desc_stencil_push_i32_or) return &desc_stencil_push_i32_or_s1;
     if (d == &desc_stencil_get_field) return &desc_stencil_get_field_s1;
+    if (d == &desc_stencil_get_field_mono) return &desc_stencil_get_field_mono_s1;
     if (d == &desc_stencil_get_length) return &desc_stencil_get_length_s1;
     if (d == &desc_stencil_get_array_el) return &desc_stencil_get_array_el_s1;
     if (d == &desc_stencil_get_loc_get_array_el) return &desc_stencil_get_loc_get_array_el_s1;
@@ -1766,6 +1810,7 @@ static const QjsStencilDesc *qjs_jit_tos_s1_to_s0(const QjsStencilDesc *d)
     if (d == &desc_stencil_add_loc) return &desc_stencil_add_loc_s1;
     if (d == &desc_stencil_drop) return &desc_stencil_drop_s1;
     if (d == &desc_stencil_put_field) return &desc_stencil_put_field_s1;
+    if (d == &desc_stencil_put_field_mono) return &desc_stencil_put_field_mono_s1;
     if (d == &desc_stencil_put_array_el) return &desc_stencil_put_array_el_s1;
     if (d == &desc_stencil_if_false) return &desc_stencil_if_false_s1;
     if (d == &desc_stencil_if_true) return &desc_stencil_if_true_s1;
@@ -2355,7 +2400,9 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
                 can_fast_call = false;
             } else if (d == &desc_stencil_push_this || d == &desc_stencil_push_this_tos ||
                        d == &desc_stencil_push_this_get_field || d == &desc_stencil_push_this_get_field_tos ||
-                       d == &desc_stencil_push_this_get_field_s1 || d == &desc_stencil_push_this_get_field2) {
+                       d == &desc_stencil_push_this_get_field_s1 || d == &desc_stencil_push_this_get_field2 ||
+                       d == &desc_stencil_push_this_get_field_mono || d == &desc_stencil_push_this_get_field_mono_tos ||
+                       d == &desc_stencil_push_this_get_field_mono_s1) {
                 needs_obj_this = true;
             }
         }
