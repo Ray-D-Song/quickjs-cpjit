@@ -20224,18 +20224,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             if (likely(e->shape_id == sid)) {
                                 set_value(ctx, &p->prop[e->prop_idx].u.value, sp[-1]);
                                 if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
-                                JS_FreeValue(ctx, obj);
-                                sp -= 2;
-                                BREAK;
+                                goto put_field_done;
                             }
                             for (int k = 1; k < QJS_IC_SLOTS; k++) {
                                 e = &ic->entries[k];
                                 if (e->shape_id == sid) {
                                     set_value(ctx, &p->prop[e->prop_idx].u.value, sp[-1]);
                                     if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
-                                    JS_FreeValue(ctx, obj);
-                                    sp -= 2;
-                                    BREAK;
+                                    goto put_field_done;
                                 }
                             }
                             if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
@@ -20255,6 +20251,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     } else {
                         goto put_field_slow_path;
                     }
+                put_field_done:
                     JS_FreeValue(ctx, obj);
                     sp -= 2;
                 } else {
