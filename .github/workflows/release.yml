@@ -27,7 +27,7 @@ jobs:
           ls -lh qjs-linux-x86_64
           file qjs-linux-x86_64
           ./qjs-linux-x86_64 -e 'let s=0; function f(o){ o.x=1; return o.x; } for(let i=0;i<100;i++){ s+=f({x:0}); s+=f({y:0,x:0}); } if(s!==200) throw new Error(s);'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: qjs-linux-x86_64
           path: qjs-linux-x86_64
@@ -47,11 +47,11 @@ jobs:
           cmake --build build-x86_64 --target qjs_exe -j
           cp build-x86_64/qjs qjs-darwin-x86_64
           strip qjs-darwin-x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: qjs-darwin-arm64
           path: qjs-darwin-arm64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: qjs-darwin-x86_64
           path: qjs-darwin-x86_64
@@ -67,7 +67,7 @@ jobs:
           cmake --build build --config Release --target qjs_exe --parallel
           Copy-Item build\Release\qjs.exe qjs-windows-x86_64.exe
           .\qjs-windows-x86_64.exe -e "let s=0; function f(o){ o.x=1; return o.x; } for(let i=0;i<100;i++){ s+=f({x:0}); s+=f({y:0,x:0}); } if(s!==200) throw new Error(s);"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: qjs-windows-x86_64.exe
           path: qjs-windows-x86_64.exe
