@@ -2,30 +2,6 @@
 
 A lightweight fork of [QuickJS-NG](https://github.com/quickjs-ng/quickjs) with a **Copy-and-Patch JIT** and **JSShape 4-way Polymorphic Inline Caching (IC)**.
 
-- **Tiny footprint**: 87 pre-compiled `x86_64` stencils total **11.16 KiB** (no LLVM or Cranelift runtime dependency); standalone Release `qjs` binary is **1.52 MiB**.
-- **Microsecond compile latency**: `memcpy` + ELF relocation patching compiles 336 V8-v7 functions in **7.85 ms** total with **0 ms** cold-start regression.
-- **Safe JSShape IC**: Uses monotonic 64-bit `shape_id` + runtime `proto_epoch` invalidation (zero ABA/dangling-pointer risk, zero GC cycles).
-- **Platform support**: Native Copy-and-Patch JIT on **Linux `x86_64`** (Clang `preserve_none` + `musttail` stencils, W^X `mmap`/`mprotect` slab, method entry + loop OSR); automatic interpreter fallback on macOS, Windows, ARM64, and WASI.
-
-## Build & Usage
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target qjs_exe -j$(nproc)
-
-# Runtime switches (same binary A/B comparison)
-QJS_CPJIT=0 ./build/qjs script.js                 # Pure QuickJS-NG interpreter
-QJS_CPJIT=ic ./build/qjs script.js                # Interpreter + JSShape 4-way IC
-QJS_CPJIT=1 ./build/qjs script.js                 # Copy-and-Patch JIT + JSShape IC (default)
-QJS_CPJIT=1 QJS_CPJIT_METRICS=1 ./build/qjs ...   # Print JIT/IC metrics on exit
-```
-
-To regenerate `qjs_stencils_x86_64.h` after editing `qjs_jit_stencils.c` (requires Clang with `preserve_none` + `musttail`):
-
-```bash
-python3 scripts/gen_stencils.py
-```
-
 ## Benchmark Results (GitHub Actions `ubuntu-latest`, commit `11cbf06`)
 
 All numbers below come directly from the [benchmark workflow](.github/workflows/benchmark.yml) (`scripts/bench_report.py`) comparing `QJS_CPJIT=0`, `QJS_CPJIT=ic`, and `QJS_CPJIT=1` on the same Release binary:
