@@ -24,6 +24,34 @@ extern char _QJS_IMM64_1[];
 extern char _QJS_HELPER_0[];
 extern char _QJS_HELPER_1[];
 
+#if defined(__aarch64__)
+#define AARCH64_IMM32(sym) __extension__ ({ \
+    uint64_t _r; \
+    __asm__( \
+        "movz %0, #:abs_g0_nc:" #sym "\n\t" \
+        "movk %0, #:abs_g1_nc:" #sym \
+        : "=r"(_r) \
+    ); \
+    (int32_t)_r; \
+})
+#define AARCH64_SYM64(sym) __extension__ ({ \
+    uintptr_t _r; \
+    __asm__( \
+        "movz %0, #:abs_g0_nc:" #sym "\n\t" \
+        "movk %0, #:abs_g1_nc:" #sym "\n\t" \
+        "movk %0, #:abs_g2_nc:" #sym "\n\t" \
+        "movk %0, #:abs_g3:" #sym \
+        : "=r"(_r) \
+    ); \
+    _r; \
+})
+#define imm32_0()   AARCH64_IMM32(_QJS_IMM32_0)
+#define imm32_1()   AARCH64_IMM32(_QJS_IMM32_1)
+#define IMM64_0()   AARCH64_SYM64(_QJS_IMM64_0)
+#define IMM64_1()   AARCH64_SYM64(_QJS_IMM64_1)
+#define HELPER_0(T) ((T)AARCH64_SYM64(_QJS_HELPER_0))
+#define HELPER_1(T) ((T)AARCH64_SYM64(_QJS_HELPER_1))
+#else
 static inline int32_t imm32_0(void) { return (int32_t)(uintptr_t)_QJS_IMM32_0; }
 static inline int32_t imm32_1(void) { return (int32_t)(uintptr_t)_QJS_IMM32_1; }
 
@@ -37,6 +65,7 @@ static inline uintptr_t sym64(void *sym) {
 #define IMM64_1()   sym64(_QJS_IMM64_1)
 #define HELPER_0(T) ((T)sym64(_QJS_HELPER_0))
 #define HELPER_1(T) ((T)sym64(_QJS_HELPER_1))
+#endif
 
 #define NEXT()      MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, tos_val, tos_tag)
 #define TARGET()    MUSTTAIL return _QJS_TARGET(ctx, sf, sp, vars, args, cpool, tos_val, tos_tag)
@@ -579,7 +608,9 @@ int64_t STENCIL_CC stencil_inc_loc(STENCIL_ARGS) {
             NEXT();
         }
         /* INT32_MAX + 1 = 2147483648.0 = 0x41e0000000000000ULL */
-        vars[idx].u.u64 = 0x41e0000000000000ULL;
+        uint64_t ov = 0x41e0000000000000ULL;
+        __asm__("" : "+r"(ov));
+        vars[idx].u.u64 = ov;
         vars[idx].tag = QJS_TAG_FLOAT64;
         NEXT();
     }
@@ -607,7 +638,9 @@ int64_t STENCIL_CC stencil_dec_loc(STENCIL_ARGS) {
             NEXT();
         }
         /* INT32_MIN - 1 = -2147483649.0 = 0xc1e0000000200000ULL */
-        vars[idx].u.u64 = 0xc1e0000000200000ULL;
+        uint64_t ov = 0xc1e0000000200000ULL;
+        __asm__("" : "+r"(ov));
+        vars[idx].u.u64 = ov;
         vars[idx].tag = QJS_TAG_FLOAT64;
         NEXT();
     }
@@ -947,7 +980,9 @@ int64_t STENCIL_CC stencil_inc(STENCIL_ARGS) {
             sp[-1].u.int32 = res;
             NEXT();
         }
-        sp[-1].u.u64 = 0x41e0000000000000ULL;
+        uint64_t ov = 0x41e0000000000000ULL;
+        __asm__("" : "+r"(ov));
+        sp[-1].u.u64 = ov;
         sp[-1].tag = QJS_TAG_FLOAT64;
         NEXT();
     }
@@ -962,7 +997,9 @@ int64_t STENCIL_CC stencil_dec(STENCIL_ARGS) {
             sp[-1].u.int32 = res;
             NEXT();
         }
-        sp[-1].u.u64 = 0xc1e0000000200000ULL;
+        uint64_t ov = 0xc1e0000000200000ULL;
+        __asm__("" : "+r"(ov));
+        sp[-1].u.u64 = ov;
         sp[-1].tag = QJS_TAG_FLOAT64;
         NEXT();
     }

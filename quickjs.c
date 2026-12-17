@@ -2422,7 +2422,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
         if (!cpjit_env)
             cpjit_env = getenv("LEXE_CPJIT");
         rt->ic_enabled = (!cpjit_env || cpjit_env[0] != '0');
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
         rt->jit_enabled = (!cpjit_env || (cpjit_env[0] != '0' && strcmp(cpjit_env, "ic") != 0));
 #else
         rt->jit_enabled = false;
@@ -2751,7 +2751,7 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
         rt->rt_info = s;
 }
 
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 static void qjs_jit_free_slabs(JSRuntime *rt);
 #endif
 
@@ -2787,7 +2787,7 @@ void JS_FreeRuntime(JSRuntime *rt)
             }
         }
     }
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
     qjs_jit_free_slabs(rt);
 #endif
     JS_FreeValueRT(rt, rt->current_exception);
@@ -18336,7 +18336,7 @@ static bool needs_backtrace(JSValue exc)
 }
 
 static void qjs_init_ic_table(JSRuntime *rt, JSFunctionBytecode *b);
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b);
 static inline int64_t qjs_jit_enter(JSRuntime *rt, void *entry, JSContext *ctx,
                                     JSStackFrame *sf, JSValue *sp,
@@ -18505,7 +18505,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         print_func_name(b);
 #endif
 
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
     if (likely(rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL)) {
         if (unlikely(!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)) {
             qjs_jit_compile_func(rt, b);
@@ -19519,7 +19519,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += diff;
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
                 if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
                     if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
                         qjs_jit_compile_func(rt, b);
@@ -19556,7 +19556,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += diff;
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
                 if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
                     if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
                         qjs_jit_compile_func(rt, b);
@@ -19593,7 +19593,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += diff;
                 if (unlikely(js_poll_interrupts(ctx)))
                     goto exception;
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
                 if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
                     if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
                         qjs_jit_compile_func(rt, b);

@@ -80,9 +80,14 @@ typedef enum QjsPatchKind {
 } QjsPatchKind;
 
 typedef enum QjsRelocType {
-    QJS_RELOC_ABS64 = 1,      /* R_X86_64_64 */
-    QJS_RELOC_PC32  = 2,      /* R_X86_64_PC32 / R_X86_64_PLT32 */
-    QJS_RELOC_ABS32 = 3,      /* R_X86_64_32 / R_X86_64_32S */
+    QJS_RELOC_ABS64 = 1,          /* R_X86_64_64 */
+    QJS_RELOC_PC32  = 2,          /* R_X86_64_PC32 / R_X86_64_PLT32 */
+    QJS_RELOC_ABS32 = 3,          /* R_X86_64_32 / R_X86_64_32S */
+    QJS_RELOC_AARCH64_JUMP26 = 4, /* R_AARCH64_JUMP26 / R_AARCH64_CALL26 */
+    QJS_RELOC_AARCH64_MOVW_G0 = 5,/* R_AARCH64_MOVW_UABS_G0[_NC] */
+    QJS_RELOC_AARCH64_MOVW_G1 = 6,/* R_AARCH64_MOVW_UABS_G1[_NC] */
+    QJS_RELOC_AARCH64_MOVW_G2 = 7,/* R_AARCH64_MOVW_UABS_G2[_NC] */
+    QJS_RELOC_AARCH64_MOVW_G3 = 8,/* R_AARCH64_MOVW_UABS_G3 */
 } QjsRelocType;
 
 typedef struct QjsStencilPatch {

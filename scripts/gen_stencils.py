@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Compile qjs_jit_stencils.c with Clang 21 (preserve_none + musttail)
-and extract machine code + relocations into qjs_stencils_x86_64.h.
-Zero external Python dependencies (uses stdlib struct/subprocess only).
+Compile qjs_jit_stencils.c with Clang (preserve_none + musttail)
+and extract machine code + relocations into qjs_stencils_x86_64.h and qjs_stencils_aarch64.h.
+Zero external Python dependencies (uses stdlib struct/subprocess/argparse only).
 """
+import argparse
 import os
 import struct
 import subprocess
@@ -12,8 +13,6 @@ import sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 QJS_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, ".."))
 SRC_C = os.path.join(QJS_DIR, "qjs_jit_stencils.c")
-OBJ_O = os.path.join(QJS_DIR, "qjs_jit_stencils.o")
-OUT_H = os.path.join(QJS_DIR, "qjs_stencils_x86_64.h")
 
 SYM_TO_KIND = {
     "_QJS_NEXT":     "QJS_PATCH_NEXT",
@@ -33,12 +32,35 @@ R_X86_64_PLT32 = 4
 R_X86_64_32    = 10
 R_X86_64_32S   = 11
 
-RELOC_MAP = {
+RELOC_MAP_X86_64 = {
     R_X86_64_64:    "QJS_RELOC_ABS64",
     R_X86_64_PC32:  "QJS_RELOC_PC32",
     R_X86_64_PLT32: "QJS_RELOC_PC32",
     R_X86_64_32:    "QJS_RELOC_ABS32",
     R_X86_64_32S:   "QJS_RELOC_ABS32",
+}
+
+# ELF64 AArch64 relocation types
+R_AARCH64_MOVW_UABS_G0    = 263
+R_AARCH64_MOVW_UABS_G0_NC = 264
+R_AARCH64_MOVW_UABS_G1    = 265
+R_AARCH64_MOVW_UABS_G1_NC = 266
+R_AARCH64_MOVW_UABS_G2    = 267
+R_AARCH64_MOVW_UABS_G2_NC = 268
+R_AARCH64_MOVW_UABS_G3    = 269
+R_AARCH64_JUMP26          = 282
+R_AARCH64_CALL26          = 283
+
+RELOC_MAP_AARCH64 = {
+    R_AARCH64_JUMP26:          "QJS_RELOC_AARCH64_JUMP26",
+    R_AARCH64_CALL26:          "QJS_RELOC_AARCH64_JUMP26",
+    R_AARCH64_MOVW_UABS_G0:    "QJS_RELOC_AARCH64_MOVW_G0",
+    R_AARCH64_MOVW_UABS_G0_NC: "QJS_RELOC_AARCH64_MOVW_G0",
+    R_AARCH64_MOVW_UABS_G1:    "QJS_RELOC_AARCH64_MOVW_G1",
+    R_AARCH64_MOVW_UABS_G1_NC: "QJS_RELOC_AARCH64_MOVW_G1",
+    R_AARCH64_MOVW_UABS_G2:    "QJS_RELOC_AARCH64_MOVW_G2",
+    R_AARCH64_MOVW_UABS_G2_NC: "QJS_RELOC_AARCH64_MOVW_G2",
+    R_AARCH64_MOVW_UABS_G3:    "QJS_RELOC_AARCH64_MOVW_G3",
 }
 
 
@@ -47,7 +69,9 @@ def read_cstr(buf, off):
     return buf[off:end].decode("ascii")
 
 
-def parse_elf64(data):
+def parse_elf64(data, arch):
+    reloc_map = RELOC_MAP_X86_64 if arch == "x86_64" else RELOC_MAP_AARCH64
+
     e_shoff = struct.unpack_from("<Q", data, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
 
@@ -107,48 +131,68 @@ def parse_elf64(data):
             patches = []
             for r_off, r_type, r_add, sym_name in relas:
                 if sym_name not in SYM_TO_KIND:
-                    raise RuntimeError(f"Unexpected relocation symbol '{sym_name}' in {fn_name} (type={r_type})")
-                if r_type not in RELOC_MAP:
-                    raise RuntimeError(f"Unsupported relocation type {r_type} for {sym_name} in {fn_name}")
-                patches.append((r_off, SYM_TO_KIND[sym_name], RELOC_MAP[r_type], r_add))
+                    raise RuntimeError(f"[{arch}] Unexpected relocation symbol '{sym_name}' in {fn_name} (type={r_type})")
+                if r_type not in reloc_map:
+                    raise RuntimeError(f"[{arch}] Unsupported relocation type {r_type} for {sym_name} in {fn_name}")
+                patches.append((r_off, SYM_TO_KIND[sym_name], reloc_map[r_type], r_add))
 
-            # Detect trailing 5-byte `jmp rel32` to _QJS_NEXT so sequential stencils can fall through
+            # Detect trailing unconditional branch to _QJS_NEXT so sequential stencils can fall through
             fallthrough_size = len(code)
-            if len(code) >= 5 and code[-5] == 0xE9:
-                for p in patches:
-                    if p[0] == len(code) - 4 and p[1] == "QJS_PATCH_NEXT" and p[2] == "QJS_RELOC_PC32":
-                        fallthrough_size = len(code) - 5
-                        break
+            if arch == "x86_64":
+                if len(code) >= 5 and code[-5] == 0xE9:
+                    for p in patches:
+                        if p[0] == len(code) - 4 and p[1] == "QJS_PATCH_NEXT" and p[2] == "QJS_RELOC_PC32":
+                            fallthrough_size = len(code) - 5
+                            break
+            else:  # aarch64: trailing 4-byte `b _QJS_NEXT` (0x14xxxxxx)
+                if len(code) >= 4:
+                    tail_insn = struct.unpack_from("<I", code, len(code) - 4)[0]
+                    if (tail_insn & 0xFC000000) == 0x14000000:
+                        for p in patches:
+                            if p[0] == len(code) - 4 and p[1] == "QJS_PATCH_NEXT" and p[2] == "QJS_RELOC_AARCH64_JUMP26":
+                                fallthrough_size = len(code) - 4
+                                break
 
             stencils.append((fn_name, code, fallthrough_size, patches))
 
     return stencils
 
 
-def main():
-    clang = os.environ.get("CLANG", "clang")
+def generate_arch(clang, arch):
+    obj_o = os.path.join(QJS_DIR, f"qjs_jit_stencils_{arch}.o")
+    out_h = os.path.join(QJS_DIR, f"qjs_stencils_{arch}.h")
+    guard = f"QJS_STENCILS_{arch.upper()}_H"
+
+    if arch == "x86_64":
+        target_flags = ["--target=x86_64-unknown-linux-gnu", "-mno-red-zone"]
+    elif arch == "aarch64":
+        # -ffixed-x18 keeps generated code ABI-safe on both Linux ARM64 and macOS Apple Silicon
+        target_flags = ["--target=aarch64-unknown-linux-gnu", "-ffixed-x18"]
+    else:
+        raise ValueError(f"Unsupported arch: {arch}")
+
     cmd = [
-        clang, "--target=x86_64-unknown-linux-gnu",
+        clang, *target_flags,
         "-O3", "-ffp-contract=off", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fomit-frame-pointer", "-ffunction-sections", "-fno-asynchronous-unwind-tables",
-        "-fno-jump-tables", "-mno-red-zone",
-        "-c", SRC_C, "-o", OBJ_O,
+        "-fno-jump-tables",
+        "-c", SRC_C, "-o", obj_o,
     ]
     print("Running:", " ".join(cmd))
     subprocess.run(cmd, check=True)
 
-    with open(OBJ_O, "rb") as f:
+    with open(obj_o, "rb") as f:
         data = f.read()
-    os.remove(OBJ_O)
+    os.remove(obj_o)
 
-    stencils = parse_elf64(data)
+    stencils = parse_elf64(data, arch)
     total_bytes = sum(len(c) for _, c, _, _ in stencils)
-    print(f"Extracted {len(stencils)} stencils, total machine code: {total_bytes} bytes ({total_bytes / 1024:.2f} KiB)")
+    print(f"[{arch}] Extracted {len(stencils)} stencils, total machine code: {total_bytes} bytes ({total_bytes / 1024:.2f} KiB)")
 
     lines = [
-        "/* Auto-generated by scripts/gen_stencils.py — DO NOT EDIT MANUALLY */",
-        "#ifndef QJS_STENCILS_X86_64_H",
-        "#define QJS_STENCILS_X86_64_H",
+        f"/* Auto-generated by scripts/gen_stencils.py ({arch}) — DO NOT EDIT MANUALLY */",
+        f"#ifndef {guard}",
+        f"#define {guard}",
         '#include "qjs_jit_abi.h"',
         "",
     ]
@@ -168,11 +212,21 @@ def main():
             )
         lines.append("")
 
-    lines.append("#endif /* QJS_STENCILS_X86_64_H */")
+    lines.append(f"#endif /* {guard} */")
 
-    with open(OUT_H, "w") as f:
+    with open(out_h, "w") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"Wrote {OUT_H}")
+    print(f"Wrote {out_h}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", choices=["x86_64", "aarch64", "all"], default="all")
+    args = ap.parse_args()
+    clang = os.environ.get("CLANG", "clang")
+    arches = ["x86_64", "aarch64"] if args.arch == "all" else [args.arch]
+    for arch in arches:
+        generate_arch(clang, arch)
 
 
 if __name__ == "__main__":

@@ -6,12 +6,23 @@
 #ifndef QJS_JIT_H
 #define QJS_JIT_H
 
-#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 
 #include <sys/mman.h>
 #include <time.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <pthread.h>
+#include <libkern/OSCacheControl.h>
+#endif
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #include "qjs_jit_abi.h"
+#if defined(__x86_64__)
 #include "qjs_stencils_x86_64.h"
+#elif defined(__aarch64__)
+#include "qjs_stencils_aarch64.h"
+#endif
 
 /* Compile-time ABI layout verification against quickjs.c structs */
 _Static_assert((int)offsetof(JSMallocBlockHeader, ref_count) - (int)offsetof(JSMallocBlockHeader, user_data) == QJS_OFF_REF_COUNT, "JSMallocBlockHeader.ref_count offset mismatch");
@@ -64,7 +75,12 @@ static QjsJitSlab *qjs_jit_alloc_slab(JSRuntime *rt, size_t min_size)
         sz = (min_size + 4095u) & ~4095u;
     if (rt->jit_code_bytes + sz > QJS_JIT_MAX_CODE_BYTES)
         return NULL;
+#if defined(__APPLE__) && defined(__aarch64__)
+    void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+#else
     void *mem = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
     if (mem == MAP_FAILED)
         return NULL;
     QjsJitSlab *slab = js_mallocz_rt(rt, sizeof(*slab));
@@ -75,10 +91,50 @@ static QjsJitSlab *qjs_jit_alloc_slab(JSRuntime *rt, size_t min_size)
     slab->mem = (uint8_t *)mem;
     slab->size = sz;
     slab->used = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    slab->is_exec = true;
+#else
     slab->is_exec = false;
+#endif
     slab->next = rt->jit_slabs;
     rt->jit_slabs = slab;
     return slab;
+}
+
+static inline bool qjs_jit_make_writable(QjsJitSlab *slab)
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    (void)slab;
+    pthread_jit_write_protect_np(0);
+    return true;
+#else
+    if (slab->is_exec) {
+        if (mprotect(slab->mem, slab->size, PROT_READ | PROT_WRITE) != 0)
+            return false;
+        slab->is_exec = false;
+    }
+    return true;
+#endif
+}
+
+static inline bool qjs_jit_make_executable(QjsJitSlab *slab, void *addr, size_t len)
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    (void)slab;
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(addr, len);
+    return true;
+#else
+#if defined(__aarch64__)
+    __builtin___clear_cache((char *)addr, (char *)addr + len);
+#else
+    (void)addr; (void)len;
+#endif
+    if (mprotect(slab->mem, slab->size, PROT_READ | PROT_EXEC) != 0)
+        return false;
+    slab->is_exec = true;
+    return true;
+#endif
 }
 
 static void qjs_jit_free_slabs(JSRuntime *rt)
@@ -102,11 +158,12 @@ static bool qjs_jit_ensure_trampoline(JSRuntime *rt)
     QjsJitSlab *slab = qjs_jit_alloc_slab(rt, 4096);
     if (!slab)
         return false;
+    if (!qjs_jit_make_writable(slab))
+        return false;
     memcpy(slab->mem, desc_qjs_jit_trampoline.code, desc_qjs_jit_trampoline.size);
     slab->used = (desc_qjs_jit_trampoline.size + 15u) & ~15u;
-    if (mprotect(slab->mem, slab->size, PROT_READ | PROT_EXEC) != 0)
+    if (!qjs_jit_make_executable(slab, slab->mem, desc_qjs_jit_trampoline.size))
         return false;
-    slab->is_exec = true;
     rt->jit_trampoline = (void *)slab->mem;
     return true;
 }
@@ -543,8 +600,13 @@ static inline int qjs_jit_fast_call(JSContext *ctx, JSStackFrame *caller_sf,
 
     JSStackFrame child_sf;
     JSValue local_buf[32];
-    if (unlikely(js_check_stack_overflow(rt, sizeof(child_sf) + sizeof(local_buf))))
-        return 1;
+    if (unlikely(js_check_stack_overflow(rt, 0))) {
+        JS_ThrowStackOverflow(ctx);
+        if (needs_backtrace(rt->current_exception) || JS_IsUndefined(ctx->error_back_trace)) {
+            build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+        }
+        return -1;
+    }
 
     child_sf.prev_frame = caller_sf;
     child_sf.cur_func = func_obj;
@@ -567,6 +629,11 @@ static inline int qjs_jit_fast_call(JSContext *ctx, JSStackFrame *caller_sf,
     if (unlikely(rt->cpjit_metrics)) rt->jit_entries++;
     int64_t jit_res = qjs_jit_enter(rt, b->jit_entry, b->realm, &child_sf,
                                     local_buf + vc, local_buf, call_argv, b->cpool);
+    if (unlikely(jit_res < 0)) {
+        if (needs_backtrace(rt->current_exception) || JS_IsUndefined(ctx->error_back_trace)) {
+            build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
+        }
+    }
     rt->current_stack_frame = caller_sf;
 
     JSValue *end_sp = child_sf.cur_sp;
@@ -2018,14 +2085,11 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
             return;
         }
     }
-    if (slab->is_exec) {
-        if (mprotect(slab->mem, slab->size, PROT_READ | PROT_WRITE) != 0) {
-            js_free_rt(rt, plans);
-            js_free_rt(rt, pc_to_off);
-            b->jit_failed = 1;
-            return;
-        }
-        slab->is_exec = false;
+    if (!qjs_jit_make_writable(slab)) {
+        js_free_rt(rt, plans);
+        js_free_rt(rt, pc_to_off);
+        b->jit_failed = 1;
+        return;
     }
 
     uint8_t *base = slab->mem + slab->used;
@@ -2067,17 +2131,31 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
             } else if (pt->reloc_type == QJS_RELOC_ABS64) {
                 uint64_t v64 = val + (uint64_t)(int64_t)pt->addend;
                 memcpy(patch_loc, &v64, 8);
+            } else if (pt->reloc_type == QJS_RELOC_AARCH64_JUMP26) {
+                int64_t rel = ((int64_t)val - (int64_t)(uintptr_t)patch_loc + (int64_t)pt->addend) >> 2;
+                uint32_t insn;
+                memcpy(&insn, patch_loc, 4);
+                insn = (insn & 0xfc000000u) | ((uint32_t)rel & 0x03ffffffu);
+                memcpy(patch_loc, &insn, 4);
+            } else if (pt->reloc_type >= QJS_RELOC_AARCH64_MOVW_G0 &&
+                       pt->reloc_type <= QJS_RELOC_AARCH64_MOVW_G3) {
+                unsigned shift = (unsigned)(pt->reloc_type - QJS_RELOC_AARCH64_MOVW_G0) * 16u;
+                uint64_t v64 = val + (uint64_t)(int64_t)pt->addend;
+                uint32_t imm16 = (uint32_t)((v64 >> shift) & 0xffffu);
+                uint32_t insn;
+                memcpy(&insn, patch_loc, 4);
+                insn = (insn & ~(0xffffu << 5)) | (imm16 << 5);
+                memcpy(patch_loc, &insn, 4);
             }
         }
     }
 
-    if (mprotect(slab->mem, slab->size, PROT_READ | PROT_EXEC) != 0) {
+    if (!qjs_jit_make_executable(slab, base, cur_off)) {
         js_free_rt(rt, plans);
         js_free_rt(rt, pc_to_off);
         b->jit_failed = 1;
         return;
     }
-    slab->is_exec = true;
 
     b->jit_entry = base;
     b->jit_pc_to_off = pc_to_off;
@@ -2102,5 +2180,5 @@ static inline int64_t qjs_jit_enter(JSRuntime *rt, void *entry, JSContext *ctx,
     return tramp(entry, ctx, sf, sp, var_buf, arg_buf, cpool);
 }
 
-#endif /* (__linux__ || __APPLE__) && __x86_64__ */
+#endif /* (__linux__ || __APPLE__) && (__x86_64__ || __aarch64__) */
 #endif /* QJS_JIT_H */
