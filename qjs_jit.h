@@ -1262,6 +1262,100 @@ static uint32_t qjs_jit_try_fuse(JSRuntime *rt, JSFunctionBytecode *b,
     return 0;
 }
 
+/* TOS caching stencil mapping tables */
+static const QjsStencilDesc *qjs_jit_tos_s0_to_s1(const QjsStencilDesc *d)
+{
+    if (d == &desc_stencil_push_i32) return &desc_stencil_push_i32_tos;
+    if (d == &desc_stencil_push_special) return &desc_stencil_push_special_tos;
+    if (d == &desc_stencil_push_const) return &desc_stencil_push_const_tos;
+    if (d == &desc_stencil_get_loc) return &desc_stencil_get_loc_tos;
+    if (d == &desc_stencil_get_arg) return &desc_stencil_get_arg_tos;
+    if (d == &desc_stencil_push_this) return &desc_stencil_push_this_tos;
+    if (d == &desc_stencil_get_var_ref) return &desc_stencil_get_var_ref_tos;
+    if (d == &desc_stencil_push_this_get_field) return &desc_stencil_push_this_get_field_tos;
+    if (d == &desc_stencil_get_loc_get_field) return &desc_stencil_get_loc_get_field_tos;
+    if (d == &desc_stencil_get_arg_get_field) return &desc_stencil_get_arg_get_field_tos;
+    if (d == &desc_stencil_get_loc_get_length) return &desc_stencil_get_loc_get_length_tos;
+    if (d == &desc_stencil_get_arg_get_length) return &desc_stencil_get_arg_get_length_tos;
+    if (d == &desc_stencil_get_loc_get_loc_get_array_el) return &desc_stencil_get_loc_get_loc_get_array_el_tos;
+    if (d == &desc_stencil_get_arg_get_loc_get_array_el) return &desc_stencil_get_arg_get_loc_get_array_el_tos;
+    if (d == &desc_stencil_get_loc_push_i32_add) return &desc_stencil_get_loc_push_i32_add_tos;
+    if (d == &desc_stencil_get_loc_push_i32_sub) return &desc_stencil_get_loc_push_i32_sub_tos;
+    return NULL;
+}
+
+static const QjsStencilDesc *qjs_jit_tos_s1_to_s1(const QjsStencilDesc *d)
+{
+    if (d == &desc_stencil_push_i32) return &desc_stencil_push_i32_s1;
+    if (d == &desc_stencil_push_const) return &desc_stencil_push_const_s1;
+    if (d == &desc_stencil_get_loc) return &desc_stencil_get_loc_s1;
+    if (d == &desc_stencil_get_arg) return &desc_stencil_get_arg_s1;
+    if (d == &desc_stencil_get_loc_get_field) return &desc_stencil_get_loc_get_field_s1;
+    if (d == &desc_stencil_push_this_get_field) return &desc_stencil_push_this_get_field_s1;
+    if (d == &desc_stencil_get_loc_get_length) return &desc_stencil_get_loc_get_length_s1;
+    if (d == &desc_stencil_get_arg_get_length) return &desc_stencil_get_arg_get_length_s1;
+    if (d == &desc_stencil_get_loc_get_loc_get_array_el) return &desc_stencil_get_loc_get_loc_get_array_el_s1;
+    if (d == &desc_stencil_get_arg_get_loc_get_array_el) return &desc_stencil_get_arg_get_loc_get_array_el_s1;
+    if (d == &desc_stencil_add) return &desc_stencil_add_s1;
+    if (d == &desc_stencil_sub) return &desc_stencil_sub_s1;
+    if (d == &desc_stencil_mul) return &desc_stencil_mul_s1;
+    if (d == &desc_stencil_div) return &desc_stencil_div_s1;
+    if (d == &desc_stencil_mod) return &desc_stencil_mod_s1;
+    if (d == &desc_stencil_shl) return &desc_stencil_shl_s1;
+    if (d == &desc_stencil_sar) return &desc_stencil_sar_s1;
+    if (d == &desc_stencil_shr) return &desc_stencil_shr_s1;
+    if (d == &desc_stencil_and) return &desc_stencil_and_s1;
+    if (d == &desc_stencil_or) return &desc_stencil_or_s1;
+    if (d == &desc_stencil_xor) return &desc_stencil_xor_s1;
+    if (d == &desc_stencil_push_i32_add) return &desc_stencil_push_i32_add_s1;
+    if (d == &desc_stencil_push_i32_and) return &desc_stencil_push_i32_and_s1;
+    if (d == &desc_stencil_push_i32_or) return &desc_stencil_push_i32_or_s1;
+    if (d == &desc_stencil_get_field) return &desc_stencil_get_field_s1;
+    if (d == &desc_stencil_get_length) return &desc_stencil_get_length_s1;
+    if (d == &desc_stencil_get_array_el) return &desc_stencil_get_array_el_s1;
+    if (d == &desc_stencil_get_loc_get_array_el) return &desc_stencil_get_loc_get_array_el_s1;
+    if (d == &desc_stencil_set_loc) return &desc_stencil_set_loc_s1;
+    if (d == &desc_stencil_set_arg) return &desc_stencil_set_arg_s1;
+    if (d == &desc_stencil_dup) return &desc_stencil_dup_s1;
+    if (d == &desc_stencil_lnot) return &desc_stencil_lnot_s1;
+    if (d == &desc_stencil_neg) return &desc_stencil_neg_s1;
+    if (d == &desc_stencil_not) return &desc_stencil_not_s1;
+    if (d == &desc_stencil_inc) return &desc_stencil_inc_s1;
+    if (d == &desc_stencil_dec) return &desc_stencil_dec_s1;
+    return NULL;
+}
+
+static const QjsStencilDesc *qjs_jit_tos_s1_to_s0(const QjsStencilDesc *d)
+{
+    if (d == &desc_stencil_return) return &desc_stencil_return_s1;
+    if (d == &desc_stencil_put_loc) return &desc_stencil_put_loc_s1;
+    if (d == &desc_stencil_put_arg) return &desc_stencil_put_arg_s1;
+    if (d == &desc_stencil_put_var_ref) return &desc_stencil_put_var_ref_s1;
+    if (d == &desc_stencil_add_loc) return &desc_stencil_add_loc_s1;
+    if (d == &desc_stencil_drop) return &desc_stencil_drop_s1;
+    if (d == &desc_stencil_put_field) return &desc_stencil_put_field_s1;
+    if (d == &desc_stencil_put_array_el) return &desc_stencil_put_array_el_s1;
+    if (d == &desc_stencil_if_false) return &desc_stencil_if_false_s1;
+    if (d == &desc_stencil_if_true) return &desc_stencil_if_true_s1;
+    if (d == &desc_stencil_lt_if_false) return &desc_stencil_lt_if_false_s1;
+    if (d == &desc_stencil_lt_if_true) return &desc_stencil_lt_if_true_s1;
+    if (d == &desc_stencil_lte_if_false) return &desc_stencil_lte_if_false_s1;
+    if (d == &desc_stencil_lte_if_true) return &desc_stencil_lte_if_true_s1;
+    if (d == &desc_stencil_gt_if_false) return &desc_stencil_gt_if_false_s1;
+    if (d == &desc_stencil_gt_if_true) return &desc_stencil_gt_if_true_s1;
+    if (d == &desc_stencil_gte_if_false) return &desc_stencil_gte_if_false_s1;
+    if (d == &desc_stencil_gte_if_true) return &desc_stencil_gte_if_true_s1;
+    if (d == &desc_stencil_strict_eq_if_false) return &desc_stencil_strict_eq_if_false_s1;
+    if (d == &desc_stencil_strict_eq_if_true) return &desc_stencil_strict_eq_if_true_s1;
+    if (d == &desc_stencil_strict_neq_if_false) return &desc_stencil_strict_neq_if_false_s1;
+    if (d == &desc_stencil_strict_neq_if_true) return &desc_stencil_strict_neq_if_true_s1;
+    if (d == &desc_stencil_eq_if_false) return &desc_stencil_eq_if_false_s1;
+    if (d == &desc_stencil_eq_if_true) return &desc_stencil_eq_if_true_s1;
+    if (d == &desc_stencil_neq_if_false) return &desc_stencil_neq_if_false_s1;
+    if (d == &desc_stencil_neq_if_true) return &desc_stencil_neq_if_true_s1;
+    return NULL;
+}
+
 static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
 {
     if (!rt->jit_enabled || b->jit_entry || b->jit_failed)
@@ -1323,7 +1417,8 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
         return;
     }
 
-    QjsInsnPlan *plans = js_malloc_rt(rt, sizeof(QjsInsnPlan) * (size_t)n_insns);
+    /* Up to 2x n_insns to accommodate inserted tos_flush transitions */
+    QjsInsnPlan *plans = js_malloc_rt(rt, sizeof(QjsInsnPlan) * (size_t)(n_insns * 2 + 1));
     uint32_t *pc_to_off = js_malloc_rt(rt, sizeof(uint32_t) * (size_t)len);
     if (!plans || !pc_to_off) {
         js_free_rt(rt, is_target);
@@ -1334,30 +1429,83 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     }
     memset(pc_to_off, 0xff, sizeof(uint32_t) * (size_t)len);
 
-    /* Pass 1: select stencils (with peephole super-stencil fusion) and compute native offsets */
-    uint32_t cur_off = 0;
+    /* Pass 1: select stencils (with peephole super-stencil fusion + TOS register caching) */
     int n_plans = 0;
+    int tos = 0;
     pos = 0;
     while (pos < len) {
-        QjsInsnPlan *pl = &plans[n_plans];
-        uint32_t step = qjs_jit_try_fuse(rt, b, (uint32_t)pos, (uint32_t)len, is_target, pl);
+        if (is_target[pos] && tos == 1) {
+            QjsInsnPlan *fl = &plans[n_plans++];
+            memset(fl, 0, sizeof(*fl));
+            fl->desc = &desc_stencil_tos_flush;
+            fl->pc_off = 0xffffffffu;
+            fl->target_pc = -1;
+            tos = 0;
+        }
+
+        QjsInsnPlan tmp;
+        uint32_t step = qjs_jit_try_fuse(rt, b, (uint32_t)pos, (uint32_t)len, is_target, &tmp);
         if (step == 0) {
             step = (uint32_t)short_opcode_info(buf[pos]).size;
-            qjs_jit_select_stencil(rt, b, (uint32_t)pos, step, pl);
+            qjs_jit_select_stencil(rt, b, (uint32_t)pos, step, &tmp);
         }
+
+        if (tos == 1) {
+            const QjsStencilDesc *u1 = qjs_jit_tos_s1_to_s1(tmp.desc);
+            if (u1) {
+                tmp.desc = u1;
+            } else {
+                const QjsStencilDesc *u0 = qjs_jit_tos_s1_to_s0(tmp.desc);
+                if (u0) {
+                    tmp.desc = u0;
+                    tos = 0;
+                } else {
+                    /* Flush TOS to memory before running S0-only stencil */
+                    QjsInsnPlan *fl = &plans[n_plans++];
+                    memset(fl, 0, sizeof(*fl));
+                    fl->desc = &desc_stencil_tos_flush;
+                    fl->pc_off = 0xffffffffu;
+                    fl->target_pc = -1;
+                    tos = 0;
+                    /* Now in S0: check if tmp can produce TOS */
+                    if (pos + (int)step < len) {
+                        const QjsStencilDesc *up = qjs_jit_tos_s0_to_s1(tmp.desc);
+                        if (up) {
+                            tmp.desc = up;
+                            tos = 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            if (pos + (int)step < len) {
+                const QjsStencilDesc *up = qjs_jit_tos_s0_to_s1(tmp.desc);
+                if (up) {
+                    tmp.desc = up;
+                    tos = 1;
+                }
+            }
+        }
+
+        plans[n_plans++] = tmp;
+        pos += (int)step;
+    }
+    js_free_rt(rt, is_target);
+
+    /* Pass 1.5: compute native offsets and pc_to_off map */
+    uint32_t cur_off = 0;
+    for (int i = 0; i < n_plans; i++) {
+        QjsInsnPlan *pl = &plans[i];
         pl->native_off = cur_off;
-        pc_to_off[pos] = cur_off;
-        /* Use fallthrough_size when there is a following instruction right after */
-        if (pos + (int)step < len && pl->desc->fallthrough_size < pl->desc->size) {
+        if (pl->pc_off != 0xffffffffu)
+            pc_to_off[pl->pc_off] = cur_off;
+        if (i + 1 < n_plans && pl->desc->fallthrough_size < pl->desc->size) {
             pl->emit_len = pl->desc->fallthrough_size;
         } else {
             pl->emit_len = pl->desc->size;
         }
         cur_off += pl->emit_len;
-        pos += (int)step;
-        n_plans++;
     }
-    js_free_rt(rt, is_target);
 
     /* Validate all branch targets */
     for (int i = 0; i < n_plans; i++) {
