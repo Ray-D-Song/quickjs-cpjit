@@ -371,10 +371,13 @@ static int qjs_jit_h_call_constructor(JSContext *ctx, JSStackFrame *sf, JSValue 
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
     JSValue ret_val = JS_CallConstructorInternal(ctx, call_argv[-2], call_argv[-1],
                                                  (int)argc, vc(call_argv), 0);
+    JSRuntime *rt = ctx->rt;
+    for (int i = -2; i < (int)argc; i++) {
+        if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
+            JS_FreeValueRT(rt, call_argv[i]);
+    }
     if (unlikely(JS_IsException(ret_val)))
         return -1;
-    for (int i = -2; i < (int)argc; i++)
-        JS_FreeValue(ctx, call_argv[i]);
     call_argv[-2] = ret_val;
     return 0;
 }
@@ -656,19 +659,24 @@ static int qjs_jit_h_call(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
     JSValue ret_val;
     int fc = qjs_jit_fast_call(ctx, sf, call_argv[-1], JS_UNDEFINED, argc, call_argv, &ret_val);
+    bool is_exc = false;
     if (unlikely(fc != 0)) {
-        if (fc < 0)
-            return -1;
-        ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                  JS_UNDEFINED, (int)argc, vc(call_argv), 0);
-        if (unlikely(JS_IsException(ret_val)))
-            return -1;
+        if (fc < 0) {
+            is_exc = true;
+        } else {
+            ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
+                                      JS_UNDEFINED, (int)argc, vc(call_argv), 0);
+            if (unlikely(JS_IsException(ret_val)))
+                is_exc = true;
+        }
     }
     JSRuntime *rt = ctx->rt;
     for (int i = -1; i < (int)argc; i++) {
         if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
             JS_FreeValueRT(rt, call_argv[i]);
     }
+    if (unlikely(is_exc))
+        return -1;
     call_argv[-1] = ret_val;
     return 0;
 }
@@ -680,19 +688,24 @@ static int qjs_jit_h_call_method(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
     JSValue ret_val;
     int fc = qjs_jit_fast_call(ctx, sf, call_argv[-1], call_argv[-2], argc, call_argv, &ret_val);
+    bool is_exc = false;
     if (unlikely(fc != 0)) {
-        if (fc < 0)
-            return -1;
-        ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
-                                  JS_UNDEFINED, (int)argc, vc(call_argv), 0);
-        if (unlikely(JS_IsException(ret_val)))
-            return -1;
+        if (fc < 0) {
+            is_exc = true;
+        } else {
+            ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
+                                      JS_UNDEFINED, (int)argc, vc(call_argv), 0);
+            if (unlikely(JS_IsException(ret_val)))
+                is_exc = true;
+        }
     }
     JSRuntime *rt = ctx->rt;
     for (int i = -2; i < (int)argc; i++) {
         if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
             JS_FreeValueRT(rt, call_argv[i]);
     }
+    if (unlikely(is_exc))
+        return -1;
     call_argv[-2] = ret_val;
     return 0;
 }
