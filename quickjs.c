@@ -2753,6 +2753,7 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
 
 #if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
 static void qjs_jit_free_slabs(JSRuntime *rt);
+static void qjs_jit_release_func(JSRuntime *rt, void *entry);
 #endif
 
 void JS_FreeRuntime(JSRuntime *rt)
@@ -38007,6 +38008,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_rt(rt, b->ic_table);
     js_free_rt(rt, b->ic_pc_map);
     js_free_rt(rt, b->jit_pc_to_off);
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
+    if (b->jit_entry)
+        qjs_jit_release_func(rt, b->jit_entry);
+#endif
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {

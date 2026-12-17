@@ -57,7 +57,10 @@ typedef struct QjsJitSlab {
     uint8_t *mem;
     size_t size;
     size_t used;
+    size_t code_bytes;
+    uint32_t live_funcs;
     bool is_exec;
+    bool is_trampoline;
 } QjsJitSlab;
 
 typedef int64_t (*QjsJitTrampolineFn)(void *entry, JSContext *ctx, JSStackFrame *sf,
@@ -153,6 +156,30 @@ static void qjs_jit_free_slabs(JSRuntime *rt)
     rt->jit_trampoline = NULL;
 }
 
+static void qjs_jit_release_func(JSRuntime *rt, void *entry)
+{
+    uint8_t *p = (uint8_t *)entry;
+    QjsJitSlab **pp = &rt->jit_slabs;
+    while (*pp) {
+        QjsJitSlab *s = *pp;
+        if (p >= s->mem && p < s->mem + s->size) {
+            if (s->live_funcs > 0)
+                s->live_funcs--;
+            if (s->live_funcs == 0 && !s->is_trampoline) {
+                *pp = s->next;
+                if (rt->jit_code_bytes >= s->code_bytes)
+                    rt->jit_code_bytes -= s->code_bytes;
+                else
+                    rt->jit_code_bytes = 0;
+                munmap(s->mem, s->size);
+                js_free_rt(rt, s);
+            }
+            return;
+        }
+        pp = &s->next;
+    }
+}
+
 static bool qjs_jit_ensure_trampoline(JSRuntime *rt)
 {
     if (likely(rt->jit_trampoline != NULL))
@@ -160,6 +187,7 @@ static bool qjs_jit_ensure_trampoline(JSRuntime *rt)
     QjsJitSlab *slab = qjs_jit_alloc_slab(rt, 4096);
     if (!slab)
         return false;
+    slab->is_trampoline = true;
     if (!qjs_jit_make_writable(slab))
         return false;
     memcpy(slab->mem, desc_qjs_jit_trampoline.code, desc_qjs_jit_trampoline.size);
@@ -2333,10 +2361,12 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
         }
     }
 
-    /* Allocate from W^X slab */
+    /* Allocate from W^X slab (skip dedicated trampoline slab) */
     size_t alloc_len = (cur_off + 15u) & ~15u;
     QjsJitSlab *slab = rt->jit_slabs;
-    if (!slab || slab->used + alloc_len > slab->size) {
+    while (slab && (slab->is_trampoline || slab->used + alloc_len > slab->size))
+        slab = slab->next;
+    if (!slab) {
         slab = qjs_jit_alloc_slab(rt, alloc_len);
         if (!slab) {
             js_free_rt(rt, plans);
@@ -2416,6 +2446,9 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
         b->jit_failed = 1;
         return;
     }
+
+    slab->live_funcs++;
+    slab->code_bytes += cur_off;
 
     b->jit_entry = base;
     b->jit_pc_to_off = pc_to_off;
