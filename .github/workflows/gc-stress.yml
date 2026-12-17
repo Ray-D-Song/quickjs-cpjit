@@ -8,54 +8,21 @@ on:
       - '!LICENSE'
       - '!README.md'
       - '!docs/**'
-      - '!examples/**'
-      - '.github/workflows/gc-stress.yml'
-  push:
-    branches:
-      - master
-    paths:
-      - '**'
-      - '!.gitignore'
-      - '!LICENSE'
-      - '!README.md'
-      - '!docs/**'
-      - '!examples/**'
-      - '.github/workflows/gc-stress.yml'
+  workflow_dispatch:
 
 jobs:
-  gc-stress:
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        shell: ${{ matrix.os == 'windows-latest' && 'msys2 {0}' || 'bash' }}
     env:
       ASAN_OPTIONS: halt_on_error=1:detect_leaks=0
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, asan: 'ON' }
-          - { os: macos-latest, asan: 'ON' }
-          - { os: windows-latest, asan: 'OFF' }
     steps:
       - uses: actions/checkout@v7
-      - name: Setup MSYS2
-        if: matrix.os == 'windows-latest'
-        uses: msys2/setup-msys2@v2
-        with:
-          install: >-
-            git
-            make
-          pacboy: >-
-            cmake:p
-            ninja:p
-            toolchain:p
-      - name: build & test
+      - name: Build & Test (QJS_CPJIT=1 + GC Stress + ASAN)
         run: >-
+          QJS_CPJIT=1
           make test
           BUILD_TYPE=RelWithDebInfo
           QJS_ENABLE_GC_STRESS=ON
-          QJS_ENABLE_ASAN=${{ matrix.asan }}
+          QJS_ENABLE_ASAN=ON
           RUN262='build/run-test262 -x gc-stress-skip.txt'

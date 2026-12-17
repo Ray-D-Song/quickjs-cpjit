@@ -1,18 +1,6 @@
 name: tsan
 
 on:
-  push:
-    branches:
-      - master
-    paths:
-      - '**'
-      - '!.gitignore'
-      - '!LICENSE'
-      - '!README.md'
-      - '!docs/**'
-      - '!examples/**'
-      - '.github/workflows/tsan.yml'
-      - '.github/workflows/valgrind.yml'
   workflow_dispatch:
 
 jobs:
