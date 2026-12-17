@@ -128,7 +128,8 @@ def parse_elf64(data):
 def main():
     clang = os.environ.get("CLANG", "clang")
     cmd = [
-        clang, "-O3", "-fno-pic", "-fno-pie", "-fno-stack-protector",
+        clang, "--target=x86_64-unknown-linux-gnu",
+        "-O3", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fomit-frame-pointer", "-ffunction-sections", "-fno-asynchronous-unwind-tables",
         "-fno-jump-tables", "-mno-red-zone",
         "-c", SRC_C, "-o", OBJ_O,

@@ -6,7 +6,7 @@
 #ifndef QJS_JIT_H
 #define QJS_JIT_H
 
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
 
 #include <sys/mman.h>
 #include <time.h>
@@ -923,6 +923,345 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
     p->imm32_0 = (int32_t)pos;
 }
 
+static inline bool qjs_jit_decode_get_loc(const uint8_t *buf, uint32_t pos, int32_t *idx_out, uint32_t *sz_out)
+{
+    uint8_t op = buf[pos];
+    if (op >= OP_get_loc0 && op <= OP_get_loc3) {
+        *idx_out = (int32_t)(op - OP_get_loc0);
+        *sz_out = 1;
+        return true;
+    }
+    if (op == OP_get_loc8) {
+        *idx_out = buf[pos + 1];
+        *sz_out = 2;
+        return true;
+    }
+    if (op == OP_get_loc) {
+        *idx_out = get_u16(buf + pos + 1);
+        *sz_out = 3;
+        return true;
+    }
+    return false;
+}
+
+static inline bool qjs_jit_decode_get_arg(const uint8_t *buf, uint32_t pos, int32_t *idx_out, uint32_t *sz_out)
+{
+    uint8_t op = buf[pos];
+    if (op >= OP_get_arg0 && op <= OP_get_arg3) {
+        *idx_out = (int32_t)(op - OP_get_arg0);
+        *sz_out = 1;
+        return true;
+    }
+    if (op == OP_get_arg) {
+        *idx_out = get_u16(buf + pos + 1);
+        *sz_out = 3;
+        return true;
+    }
+    return false;
+}
+
+static inline bool qjs_jit_decode_push_i32(const uint8_t *buf, uint32_t pos, int32_t *val_out, uint32_t *sz_out)
+{
+    uint8_t op = buf[pos];
+    if (op == OP_push_minus1) {
+        *val_out = -1; *sz_out = 1; return true;
+    }
+    if (op >= OP_push_0 && op <= OP_push_7) {
+        *val_out = (int32_t)(op - OP_push_0); *sz_out = 1; return true;
+    }
+    if (op == OP_push_i8) {
+        *val_out = (int8_t)buf[pos + 1]; *sz_out = 2; return true;
+    }
+    if (op == OP_push_i16) {
+        *val_out = (int16_t)get_u16(buf + pos + 1); *sz_out = 3; return true;
+    }
+    if (op == OP_push_i32) {
+        *val_out = (int32_t)get_u32(buf + pos + 1); *sz_out = 5; return true;
+    }
+    return false;
+}
+
+static inline bool qjs_jit_decode_if_branch(const uint8_t *buf, uint32_t pos,
+                                            bool *is_true_out, int32_t *target_out, uint32_t *sz_out)
+{
+    uint8_t op = buf[pos];
+    if (op == OP_if_false8) {
+        *is_true_out = false;
+        *target_out = (int32_t)(pos + 1) + (int8_t)buf[pos + 1];
+        *sz_out = 2;
+        return true;
+    }
+    if (op == OP_if_false) {
+        *is_true_out = false;
+        *target_out = (int32_t)(pos + 1) + (int32_t)get_u32(buf + pos + 1);
+        *sz_out = 5;
+        return true;
+    }
+    if (op == OP_if_true8) {
+        *is_true_out = true;
+        *target_out = (int32_t)(pos + 1) + (int8_t)buf[pos + 1];
+        *sz_out = 2;
+        return true;
+    }
+    if (op == OP_if_true) {
+        *is_true_out = true;
+        *target_out = (int32_t)(pos + 1) + (int32_t)get_u32(buf + pos + 1);
+        *sz_out = 5;
+        return true;
+    }
+    return false;
+}
+
+/* Try to fuse 2 or 3 consecutive bytecodes starting at pos.
+   Returns total fused bytecode bytes (> 0) on success, 0 if no fusion applies. */
+static uint32_t qjs_jit_try_fuse(JSRuntime *rt, JSFunctionBytecode *b,
+                                 uint32_t pos, uint32_t len, const uint8_t *is_target,
+                                 QjsInsnPlan *p)
+{
+    const uint8_t *buf = b->byte_code_buf;
+    uint8_t op1 = buf[pos];
+    uint32_t sz1 = (uint32_t)short_opcode_info(op1).size;
+    uint32_t pos2 = pos + sz1;
+    if (pos2 >= len || is_target[pos2])
+        return 0;
+
+    uint8_t op2 = buf[pos2];
+    uint32_t sz2 = (uint32_t)short_opcode_info(op2).size;
+    uint32_t pos3 = pos2 + sz2;
+    bool has3 = (pos3 < len && !is_target[pos3]);
+
+    int32_t idx1 = 0, idx2 = 0, k = 0;
+    uint32_t dsz1 = 0, dsz2 = 0;
+
+    /* ---- 3-instruction fusions ---- */
+    if (has3) {
+        uint8_t op3 = buf[pos3];
+        uint32_t sz3 = (uint32_t)short_opcode_info(op3).size;
+        uint32_t end3 = pos3 + sz3;
+
+        /* get_loc + get_loc + get_array_el */
+        if (op3 == OP_get_array_el &&
+            qjs_jit_decode_get_loc(buf, pos, &idx1, &dsz1) &&
+            qjs_jit_decode_get_loc(buf, pos2, &idx2, &dsz2)) {
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end3;
+            p->target_pc = -1;
+            p->desc = &desc_stencil_get_loc_get_loc_get_array_el;
+            p->imm32_0 = idx1;
+            p->imm32_1 = idx2;
+            p->imm64_0 = (uint64_t)end3;
+            p->helper_0 = (void *)qjs_jit_h_get_array_el_slow;
+            return end3 - pos;
+        }
+        /* get_arg + get_loc + get_array_el */
+        if (op3 == OP_get_array_el &&
+            qjs_jit_decode_get_arg(buf, pos, &idx1, &dsz1) &&
+            qjs_jit_decode_get_loc(buf, pos2, &idx2, &dsz2)) {
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end3;
+            p->target_pc = -1;
+            p->desc = &desc_stencil_get_arg_get_loc_get_array_el;
+            p->imm32_0 = idx1;
+            p->imm32_1 = idx2;
+            p->imm64_0 = (uint64_t)end3;
+            p->helper_0 = (void *)qjs_jit_h_get_array_el_slow;
+            return end3 - pos;
+        }
+        /* get_loc + push_i32 + add/sub */
+        if ((op3 == OP_add || op3 == OP_sub) &&
+            qjs_jit_decode_get_loc(buf, pos, &idx1, &dsz1) &&
+            qjs_jit_decode_push_i32(buf, pos2, &k, &dsz2)) {
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end3;
+            p->target_pc = -1;
+            p->imm32_0 = idx1;
+            p->imm32_1 = k;
+            p->imm64_0 = (uint64_t)end3;
+            if (op3 == OP_add) {
+                p->desc = &desc_stencil_get_loc_push_i32_add;
+                p->helper_0 = (void *)qjs_jit_h_add_slow;
+            } else {
+                p->desc = &desc_stencil_get_loc_push_i32_sub;
+                p->helper_0 = (void *)qjs_jit_h_sub_slow;
+            }
+            return end3 - pos;
+        }
+    }
+
+    /* ---- 2-instruction fusions ---- */
+    uint32_t end2 = pos3;
+
+    /* push_this + get_field / get_field2 */
+    if (op1 == OP_push_this && (op2 == OP_get_field || op2 == OP_get_field2) &&
+        b->ic_table && b->ic_pc_map && b->ic_pc_map[pos2] != 0) {
+        QjsInlineCache *ic = &b->ic_table[b->ic_pc_map[pos2] - 1];
+        memset(p, 0, sizeof(*p));
+        p->pc_off = pos;
+        p->next_pc_off = end2;
+        p->target_pc = -1;
+        p->imm32_0 = (int32_t)pos;
+        p->imm64_0 = (uint64_t)(uintptr_t)ic;
+        p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
+        if (op2 == OP_get_field) {
+            p->desc = &desc_stencil_push_this_get_field;
+            p->helper_0 = (void *)qjs_jit_h_get_field_slow;
+        } else {
+            p->desc = &desc_stencil_push_this_get_field2;
+            p->helper_0 = (void *)qjs_jit_h_get_field2_slow;
+        }
+        return end2 - pos;
+    }
+
+    /* get_loc + get_field / get_field2 / get_length / get_array_el */
+    if (qjs_jit_decode_get_loc(buf, pos, &idx1, &dsz1)) {
+        if ((op2 == OP_get_field || op2 == OP_get_field2) &&
+            b->ic_table && b->ic_pc_map && b->ic_pc_map[pos2] != 0) {
+            QjsInlineCache *ic = &b->ic_table[b->ic_pc_map[pos2] - 1];
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end2;
+            p->target_pc = -1;
+            p->imm32_0 = idx1;
+            p->imm64_0 = (uint64_t)(uintptr_t)ic;
+            p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
+            if (op2 == OP_get_field) {
+                p->desc = &desc_stencil_get_loc_get_field;
+                p->helper_0 = (void *)qjs_jit_h_get_field_slow;
+            } else {
+                p->desc = &desc_stencil_get_loc_get_field2;
+                p->helper_0 = (void *)qjs_jit_h_get_field2_slow;
+            }
+            return end2 - pos;
+        }
+        if (op2 == OP_get_length) {
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end2;
+            p->target_pc = -1;
+            p->desc = &desc_stencil_get_loc_get_length;
+            p->imm32_0 = idx1;
+            p->imm32_1 = (int32_t)end2;
+            p->helper_0 = (void *)qjs_jit_h_get_length_slow;
+            return end2 - pos;
+        }
+        if (op2 == OP_get_array_el) {
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end2;
+            p->target_pc = -1;
+            p->desc = &desc_stencil_get_loc_get_array_el;
+            p->imm32_0 = idx1;
+            p->imm32_1 = (int32_t)end2;
+            p->helper_0 = (void *)qjs_jit_h_get_array_el_slow;
+            p->helper_1 = (void *)qjs_jit_h_free_value;
+            return end2 - pos;
+        }
+    }
+
+    /* get_arg + get_field / get_length */
+    if (qjs_jit_decode_get_arg(buf, pos, &idx1, &dsz1)) {
+        if (op2 == OP_get_field &&
+            b->ic_table && b->ic_pc_map && b->ic_pc_map[pos2] != 0) {
+            QjsInlineCache *ic = &b->ic_table[b->ic_pc_map[pos2] - 1];
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end2;
+            p->target_pc = -1;
+            p->desc = &desc_stencil_get_arg_get_field;
+            p->imm32_0 = idx1;
+            p->imm64_0 = (uint64_t)(uintptr_t)ic;
+            p->imm64_1 = (uint64_t)(uintptr_t)&rt->proto_epoch;
+            p->helper_0 = (void *)qjs_jit_h_get_field_slow;
+            return end2 - pos;
+        }
+        if (op2 == OP_get_length) {
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end2;
+            p->target_pc = -1;
+            p->desc = &desc_stencil_get_arg_get_length;
+            p->imm32_0 = idx1;
+            p->imm32_1 = (int32_t)end2;
+            p->helper_0 = (void *)qjs_jit_h_get_length_slow;
+            return end2 - pos;
+        }
+    }
+
+    /* push_i32 + add / and / or */
+    if ((op2 == OP_add || op2 == OP_and || op2 == OP_or) &&
+        qjs_jit_decode_push_i32(buf, pos, &k, &dsz1)) {
+        memset(p, 0, sizeof(*p));
+        p->pc_off = pos;
+        p->next_pc_off = end2;
+        p->target_pc = -1;
+        p->imm32_0 = k;
+        p->imm32_1 = (int32_t)end2;
+        if (op2 == OP_add) {
+            p->desc = &desc_stencil_push_i32_add;
+            p->helper_0 = (void *)qjs_jit_h_add_slow;
+        } else if (op2 == OP_and) {
+            p->desc = &desc_stencil_push_i32_and;
+            p->helper_0 = (void *)qjs_jit_h_and_slow;
+        } else {
+            p->desc = &desc_stencil_push_i32_or;
+            p->helper_0 = (void *)qjs_jit_h_or_slow;
+        }
+        return end2 - pos;
+    }
+
+    /* compare + if_false / if_true */
+    bool is_true = false;
+    int32_t target_pc = -1;
+    if (qjs_jit_decode_if_branch(buf, pos2, &is_true, &target_pc, &dsz2)) {
+        const QjsStencilDesc *d = NULL;
+        void *h0 = NULL, *h1 = NULL;
+        switch (op1) {
+        case OP_lt:
+            d = is_true ? &desc_stencil_lt_if_true : &desc_stencil_lt_if_false;
+            h0 = (void *)qjs_jit_h_lt_slow; break;
+        case OP_lte:
+            d = is_true ? &desc_stencil_lte_if_true : &desc_stencil_lte_if_false;
+            h0 = (void *)qjs_jit_h_lte_slow; break;
+        case OP_gt:
+            d = is_true ? &desc_stencil_gt_if_true : &desc_stencil_gt_if_false;
+            h0 = (void *)qjs_jit_h_gt_slow; break;
+        case OP_gte:
+            d = is_true ? &desc_stencil_gte_if_true : &desc_stencil_gte_if_false;
+            h0 = (void *)qjs_jit_h_gte_slow; break;
+        case OP_strict_eq:
+            d = is_true ? &desc_stencil_strict_eq_if_true : &desc_stencil_strict_eq_if_false;
+            h0 = (void *)qjs_jit_h_strict_eq_slow; h1 = (void *)qjs_jit_h_free_value; break;
+        case OP_strict_neq:
+            d = is_true ? &desc_stencil_strict_neq_if_true : &desc_stencil_strict_neq_if_false;
+            h0 = (void *)qjs_jit_h_strict_neq_slow; h1 = (void *)qjs_jit_h_free_value; break;
+        case OP_eq:
+            d = is_true ? &desc_stencil_eq_if_true : &desc_stencil_eq_if_false;
+            h0 = (void *)qjs_jit_h_eq_slow; h1 = (void *)qjs_jit_h_free_value; break;
+        case OP_neq:
+            d = is_true ? &desc_stencil_neq_if_true : &desc_stencil_neq_if_false;
+            h0 = (void *)qjs_jit_h_neq_slow; h1 = (void *)qjs_jit_h_free_value; break;
+        default:
+            break;
+        }
+        if (d) {
+            memset(p, 0, sizeof(*p));
+            p->pc_off = pos;
+            p->next_pc_off = end2;
+            p->target_pc = target_pc;
+            p->desc = d;
+            p->imm32_0 = (int32_t)pos2; /* next_pc_off of cmp op */
+            p->helper_0 = h0;
+            p->helper_1 = h1;
+            return end2 - pos;
+        }
+    }
+
+    return 0;
+}
+
 static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
 {
     if (!rt->jit_enabled || b->jit_entry || b->jit_failed)
@@ -943,18 +1282,43 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     int len = b->byte_code_len;
     const uint8_t *buf = b->byte_code_buf;
 
-    /* Count instructions */
+    /* Count instructions & build branch-target bitmap so peephole fusion never crosses a target */
+    uint8_t *is_target = js_mallocz_rt(rt, (size_t)len);
+    if (!is_target) {
+        b->jit_failed = 1;
+        return;
+    }
     int n_insns = 0, pos = 0;
     while (pos < len) {
-        int sz = short_opcode_info(buf[pos]).size;
+        uint8_t op = buf[pos];
+        int sz = short_opcode_info(op).size;
         if (sz <= 0 || pos + sz > len) {
+            js_free_rt(rt, is_target);
             b->jit_failed = 1;
             return;
         }
+        int32_t tpc = -1;
+        switch (op) {
+        case OP_if_false8: case OP_if_true8: case OP_goto8:
+            tpc = (pos + 1) + (int8_t)buf[pos + 1]; break;
+        case OP_goto16:
+            tpc = (pos + 1) + (int16_t)get_u16(buf + pos + 1); break;
+        case OP_if_false: case OP_if_true: case OP_goto:
+        case OP_catch: case OP_gosub:
+            tpc = (pos + 1) + (int32_t)get_u32(buf + pos + 1); break;
+        case OP_with_get_var: case OP_with_put_var: case OP_with_delete_var:
+        case OP_with_make_ref: case OP_with_get_ref: case OP_with_get_ref_undef:
+            tpc = (pos + 5) + (int32_t)get_u32(buf + pos + 5); break;
+        default:
+            break;
+        }
+        if (tpc >= 0 && tpc < len)
+            is_target[tpc] = 1;
         n_insns++;
         pos += sz;
     }
     if (n_insns == 0) {
+        js_free_rt(rt, is_target);
         b->jit_failed = 1;
         return;
     }
@@ -962,6 +1326,7 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     QjsInsnPlan *plans = js_malloc_rt(rt, sizeof(QjsInsnPlan) * (size_t)n_insns);
     uint32_t *pc_to_off = js_malloc_rt(rt, sizeof(uint32_t) * (size_t)len);
     if (!plans || !pc_to_off) {
+        js_free_rt(rt, is_target);
         js_free_rt(rt, plans);
         js_free_rt(rt, pc_to_off);
         b->jit_failed = 1;
@@ -969,29 +1334,33 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     }
     memset(pc_to_off, 0xff, sizeof(uint32_t) * (size_t)len);
 
-    /* Pass 1: select stencils and compute native offsets */
+    /* Pass 1: select stencils (with peephole super-stencil fusion) and compute native offsets */
     uint32_t cur_off = 0;
-    int idx = 0;
+    int n_plans = 0;
     pos = 0;
     while (pos < len) {
-        int sz = short_opcode_info(buf[pos]).size;
-        QjsInsnPlan *pl = &plans[idx];
-        qjs_jit_select_stencil(rt, b, (uint32_t)pos, (uint32_t)sz, pl);
+        QjsInsnPlan *pl = &plans[n_plans];
+        uint32_t step = qjs_jit_try_fuse(rt, b, (uint32_t)pos, (uint32_t)len, is_target, pl);
+        if (step == 0) {
+            step = (uint32_t)short_opcode_info(buf[pos]).size;
+            qjs_jit_select_stencil(rt, b, (uint32_t)pos, step, pl);
+        }
         pl->native_off = cur_off;
         pc_to_off[pos] = cur_off;
         /* Use fallthrough_size when there is a following instruction right after */
-        if (idx + 1 < n_insns && pl->desc->fallthrough_size < pl->desc->size) {
+        if (pos + (int)step < len && pl->desc->fallthrough_size < pl->desc->size) {
             pl->emit_len = pl->desc->fallthrough_size;
         } else {
             pl->emit_len = pl->desc->size;
         }
         cur_off += pl->emit_len;
-        pos += sz;
-        idx++;
+        pos += (int)step;
+        n_plans++;
     }
+    js_free_rt(rt, is_target);
 
     /* Validate all branch targets */
-    for (int i = 0; i < n_insns; i++) {
+    for (int i = 0; i < n_plans; i++) {
         if (plans[i].target_pc >= 0) {
             if (plans[i].target_pc >= len || pc_to_off[plans[i].target_pc] == 0xffffffffu) {
                 js_free_rt(rt, plans);
@@ -1028,13 +1397,13 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     slab->used += alloc_len;
 
     /* Pass 2: memcpy stencils and patch relocations */
-    for (int i = 0; i < n_insns; i++) {
+    for (int i = 0; i < n_plans; i++) {
         QjsInsnPlan *pl = &plans[i];
         const QjsStencilDesc *d = pl->desc;
         uint8_t *dst = base + pl->native_off;
         memcpy(dst, d->code, pl->emit_len);
 
-        uint8_t *next_addr = (i + 1 < n_insns) ? (base + plans[i + 1].native_off) : dst;
+        uint8_t *next_addr = (i + 1 < n_plans) ? (base + plans[i + 1].native_off) : dst;
         uint8_t *target_addr = (pl->target_pc >= 0) ? (base + pc_to_off[pl->target_pc]) : dst;
 
         for (uint8_t j = 0; j < d->patch_count; j++) {
@@ -1092,5 +1461,5 @@ static inline int64_t qjs_jit_enter(JSRuntime *rt, void *entry, JSContext *ctx,
     return tramp(entry, ctx, sf, sp, var_buf, arg_buf, cpool);
 }
 
-#endif /* __linux__ && __x86_64__ */
+#endif /* (__linux__ || __APPLE__) && __x86_64__ */
 #endif /* QJS_JIT_H */
