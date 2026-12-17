@@ -1478,6 +1478,340 @@ static const QjsStencilDesc *qjs_jit_tos_s1_to_s0(const QjsStencilDesc *d)
     return NULL;
 }
 
+static inline bool qjs_jit_decode_get_loc_any(const uint8_t *buf, uint32_t pos, int32_t *idx_out, uint32_t *sz_out)
+{
+    if (qjs_jit_decode_get_loc(buf, pos, idx_out, sz_out))
+        return true;
+    if (buf[pos] == OP_get_loc_check) {
+        *idx_out = get_u16(buf + pos + 1);
+        *sz_out = 3;
+        return true;
+    }
+    return false;
+}
+
+static inline bool qjs_jit_decode_put_loc(const uint8_t *buf, uint32_t pos, int32_t *idx_out, uint32_t *sz_out)
+{
+    uint8_t op = buf[pos];
+    if (op >= OP_put_loc0 && op <= OP_put_loc3) {
+        *idx_out = (int32_t)(op - OP_put_loc0);
+        *sz_out = 1;
+        return true;
+    }
+    if (op == OP_put_loc8) {
+        *idx_out = buf[pos + 1];
+        *sz_out = 2;
+        return true;
+    }
+    if (op == OP_put_loc || op == OP_put_loc_check) {
+        *idx_out = get_u16(buf + pos + 1);
+        *sz_out = 3;
+        return true;
+    }
+    return false;
+}
+
+/* Matches put_loc/put_loc_check OR dup + put_loc/put_loc_check + drop */
+static inline bool qjs_jit_decode_store_loc_any(const uint8_t *buf, uint32_t pos, uint32_t len,
+                                                const uint8_t *is_target, int32_t *idx_out, uint32_t *sz_out)
+{
+    if (qjs_jit_decode_put_loc(buf, pos, idx_out, sz_out))
+        return true;
+    if (buf[pos] == OP_dup) {
+        uint32_t p2 = pos + 1, sz2 = 0;
+        if (p2 < len && !is_target[p2] && qjs_jit_decode_put_loc(buf, p2, idx_out, &sz2)) {
+            uint32_t p3 = p2 + sz2;
+            if (p3 < len && !is_target[p3] && buf[p3] == OP_drop) {
+                *sz_out = (p3 + 1) - pos;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Matches inc_loc(i) OR get_loc_any(i) + post_inc/inc + put_loc(i) + drop */
+static inline bool qjs_jit_decode_inc_loc_any(const uint8_t *buf, uint32_t pos, uint32_t len,
+                                              const uint8_t *is_target, int32_t expected_idx, uint32_t *sz_out)
+{
+    if (buf[pos] == OP_inc_loc && (int32_t)buf[pos + 1] == expected_idx) {
+        *sz_out = 2;
+        return true;
+    }
+    int32_t g_idx = 0, p_idx = 0;
+    uint32_t sz1 = 0, sz2 = 0;
+    if (qjs_jit_decode_get_loc_any(buf, pos, &g_idx, &sz1) && g_idx == expected_idx) {
+        uint32_t p2 = pos + sz1;
+        if (p2 < len && !is_target[p2] && (buf[p2] == OP_post_inc || buf[p2] == OP_inc)) {
+            uint32_t p3 = p2 + 1;
+            if (p3 < len && !is_target[p3] && qjs_jit_decode_put_loc(buf, p3, &p_idx, &sz2) && p_idx == expected_idx) {
+                uint32_t p4 = p3 + sz2;
+                if (p4 < len && !is_target[p4] && buf[p4] == OP_drop) {
+                    *sz_out = (p4 + 1) - pos;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static inline bool qjs_jit_decode_push_const(const uint8_t *buf, uint32_t pos, int32_t *idx_out, uint32_t *sz_out)
+{
+    uint8_t op = buf[pos];
+    if (op == OP_push_const8) {
+        *idx_out = buf[pos + 1];
+        *sz_out = 2;
+        return true;
+    }
+    if (op == OP_push_const) {
+        *idx_out = (int32_t)get_u32(buf + pos + 1);
+        *sz_out = 5;
+        return true;
+    }
+    return false;
+}
+
+static inline bool qjs_jit_decode_goto_back(const uint8_t *buf, uint32_t pos, int32_t *target_out, uint32_t *sz_out)
+{
+    uint8_t op = buf[pos];
+    int32_t diff = 0;
+    if (op == OP_goto8) {
+        diff = (int8_t)buf[pos + 1]; *sz_out = 2;
+    } else if (op == OP_goto16) {
+        diff = (int16_t)get_u16(buf + pos + 1); *sz_out = 3;
+    } else if (op == OP_goto) {
+        diff = (int32_t)get_u32(buf + pos + 1); *sz_out = 5;
+    } else {
+        return false;
+    }
+    if (diff >= 0)
+        return false;
+    *target_out = (int32_t)(pos + 1) + diff;
+    return true;
+}
+
+static bool qjs_jit_try_match_unboxed_loop(JSRuntime *rt, JSFunctionBytecode *b,
+                                           uint32_t pos, uint32_t len,
+                                           const uint8_t *is_target, QjsInsnPlan *out)
+{
+    const uint8_t *buf = b->byte_code_buf;
+    uint32_t p = pos, sz = 0;
+    int32_t i_idx = 0;
+    if (!qjs_jit_decode_get_loc_any(buf, p, &i_idx, &sz))
+        return false;
+    p += sz;
+    if (p >= len || is_target[p])
+        return false;
+
+    /* Check TypedArray length header vs scalar limit header */
+    bool is_len_hdr = false;
+    int32_t arr_idx = 0, lim_val = 0;
+    uint32_t arr_is_arg = 0, lim_kind = 0;
+
+    if (qjs_jit_decode_get_loc_any(buf, p, &lim_val, &sz)) {
+        lim_kind = 0; p += sz;
+    } else if (qjs_jit_decode_get_arg(buf, p, &lim_val, &sz)) {
+        lim_kind = 1; p += sz;
+    } else if (qjs_jit_decode_push_i32(buf, p, &lim_val, &sz)) {
+        lim_kind = 2; p += sz;
+    } else {
+        return false;
+    }
+    if (p >= len || is_target[p])
+        return false;
+
+    if (buf[p] == OP_get_length && lim_kind <= 1) {
+        is_len_hdr = true;
+        arr_idx = lim_val;
+        arr_is_arg = lim_kind;
+        p += 1;
+        if (p >= len || is_target[p])
+            return false;
+    }
+
+    if (buf[p] != OP_lt)
+        return false;
+    p += 1;
+    if (p >= len || is_target[p])
+        return false;
+
+    bool is_true = false;
+    int32_t exit_pc = -1;
+    if (!qjs_jit_decode_if_branch(buf, p, &is_true, &exit_pc, &sz) || is_true)
+        return false;
+    p += sz;
+    if (p >= len || is_target[p] || exit_pc <= (int32_t)p || exit_pc > (int32_t)len)
+        return false;
+
+    /* Helper macro to ensure no internal branch targets inside loop body */
+    #define STEP_CHECK(n) do { p += (n); if (p >= len || is_target[p]) return false; } while (0)
+
+    if (is_len_hdr) {
+        /* Body: get_loc_any(s), get_loc_any/arg(a), get_loc_any(i), get_array_el, add, [push_0, or], store_loc_any(s), inc_loc_any(i), goto_back(pos) */
+        int32_t s_idx = 0, a2 = 0, i2 = 0, s2 = 0;
+        if (!qjs_jit_decode_get_loc_any(buf, p, &s_idx, &sz) || s_idx == i_idx)
+            return false;
+        if (arr_is_arg == 0 && (arr_idx == i_idx || arr_idx == s_idx))
+            return false;
+        STEP_CHECK(sz);
+
+        if (arr_is_arg == 0) {
+            if (!qjs_jit_decode_get_loc_any(buf, p, &a2, &sz) || a2 != arr_idx)
+                return false;
+        } else {
+            if (!qjs_jit_decode_get_arg(buf, p, &a2, &sz) || a2 != arr_idx)
+                return false;
+        }
+        STEP_CHECK(sz);
+
+        if (!qjs_jit_decode_get_loc_any(buf, p, &i2, &sz) || i2 != i_idx)
+            return false;
+        STEP_CHECK(sz);
+
+        if (buf[p] != OP_get_array_el)
+            return false;
+        STEP_CHECK(1);
+
+        if (buf[p] != OP_add)
+            return false;
+        STEP_CHECK(1);
+
+        bool is_i32_or0 = false;
+        if (buf[p] == OP_push_0) {
+            STEP_CHECK(1);
+            if (buf[p] != OP_or)
+                return false;
+            is_i32_or0 = true;
+            STEP_CHECK(1);
+        }
+
+        if (!qjs_jit_decode_store_loc_any(buf, p, len, is_target, &s2, &sz) || s2 != s_idx)
+            return false;
+        STEP_CHECK(sz);
+
+        if (!qjs_jit_decode_inc_loc_any(buf, p, len, is_target, i_idx, &sz))
+            return false;
+        STEP_CHECK(sz);
+
+        int32_t back_t = -1;
+        if (!qjs_jit_decode_goto_back(buf, p, &back_t, &sz) || back_t != (int32_t)pos)
+            return false;
+        if ((int32_t)(p + sz) != exit_pc)
+            return false;
+
+        memset(out, 0, sizeof(*out));
+        out->pc_off = pos;
+        out->next_pc_off = pos;
+        out->target_pc = exit_pc;
+        out->desc = is_i32_or0 ? &desc_stencil_loop_ta_i32_sum : &desc_stencil_loop_ta_f64_sum;
+        out->imm32_0 = (int32_t)(((uint32_t)i_idx & 0xffffu) | (((uint32_t)s_idx & 0xffffu) << 16));
+        out->imm32_1 = (int32_t)(((uint32_t)arr_idx & 0xffffu) | (arr_is_arg << 16));
+        out->imm64_0 = (uint64_t)(uintptr_t)&rt->interrupt_handler;
+        return true;
+    }
+
+    /* Scalar limit header: check Sub-pattern A (f64_fma) and Sub-pattern B (add_i) */
+    uint32_t body_start = p;
+
+    /* Sub-pattern A: get_loc_any(s), push_const(c1), mul, push_const(c2), add, store_loc_any(s), inc_loc_any(i), goto_back(pos) */
+    {
+        p = body_start;
+        int32_t s_idx = 0, c1_idx = 0, c2_idx = 0, s2 = 0;
+        if (qjs_jit_decode_get_loc_any(buf, p, &s_idx, &sz) && s_idx != i_idx &&
+            !(lim_kind == 0 && (lim_val == i_idx || lim_val == s_idx))) {
+            p += sz;
+            if (p < len && !is_target[p] && qjs_jit_decode_push_const(buf, p, &c1_idx, &sz) && c1_idx <= 0xffff) {
+                p += sz;
+                if (p < len && !is_target[p] && buf[p] == OP_mul) {
+                    p += 1;
+                    if (p < len && !is_target[p] && qjs_jit_decode_push_const(buf, p, &c2_idx, &sz) && c2_idx <= 0xffff) {
+                        p += sz;
+                        if (p < len && !is_target[p] && buf[p] == OP_add) {
+                            p += 1;
+                            if (p < len && !is_target[p] && qjs_jit_decode_store_loc_any(buf, p, len, is_target, &s2, &sz) && s2 == s_idx) {
+                                p += sz;
+                                if (p < len && !is_target[p] && qjs_jit_decode_inc_loc_any(buf, p, len, is_target, i_idx, &sz)) {
+                                    p += sz;
+                                    int32_t back_t = -1;
+                                    if (p < len && !is_target[p] && qjs_jit_decode_goto_back(buf, p, &back_t, &sz) &&
+                                        back_t == (int32_t)pos && (int32_t)(p + sz) == exit_pc) {
+                                        memset(out, 0, sizeof(*out));
+                                        out->pc_off = pos;
+                                        out->next_pc_off = pos;
+                                        out->target_pc = exit_pc;
+                                        out->desc = &desc_stencil_loop_f64_fma;
+                                        out->imm32_0 = (int32_t)(((uint32_t)i_idx & 0xffffu) | (((uint32_t)s_idx & 0xffffu) << 16));
+                                        out->imm32_1 = (int32_t)(((uint32_t)c1_idx & 0xffffu) | (((uint32_t)c2_idx & 0xffffu) << 16));
+                                        out->imm64_0 = (uint64_t)(uintptr_t)&rt->interrupt_handler;
+                                        out->imm64_1 = ((uint64_t)(uint32_t)lim_val) | ((uint64_t)lim_kind << 32);
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Sub-pattern B: (get_loc_any(i), add_loc(s)) OR (get_loc_any(s), get_loc_any(i), add, store_loc_any(s)) OR (get_loc0_loc1, add, store_loc_any(0)) */
+    {
+        p = body_start;
+        int32_t s_idx = -1, v1 = 0, v2 = 0, s2 = 0;
+        if (buf[p] == OP_get_loc0_loc1 && i_idx == 1) {
+            p += 1;
+            if (p < len && !is_target[p] && buf[p] == OP_add) {
+                p += 1;
+                if (p < len && !is_target[p] && qjs_jit_decode_store_loc_any(buf, p, len, is_target, &s2, &sz) && s2 == 0) {
+                    s_idx = 0;
+                    p += sz;
+                }
+            }
+        } else if (qjs_jit_decode_get_loc_any(buf, p, &v1, &sz)) {
+            p += sz;
+            if (p < len && !is_target[p]) {
+                if (v1 == i_idx && buf[p] == OP_add_loc) {
+                    s_idx = (int32_t)buf[p + 1];
+                    p += 2;
+                } else if (v1 != i_idx && qjs_jit_decode_get_loc_any(buf, p, &v2, &sz) && v2 == i_idx) {
+                    p += sz;
+                    if (p < len && !is_target[p] && buf[p] == OP_add) {
+                        p += 1;
+                        if (p < len && !is_target[p] && qjs_jit_decode_store_loc_any(buf, p, len, is_target, &s2, &sz) && s2 == v1) {
+                            s_idx = v1;
+                            p += sz;
+                        }
+                    }
+                }
+            }
+        }
+        if (s_idx >= 0 && s_idx != i_idx && !(lim_kind == 0 && (lim_val == i_idx || lim_val == s_idx))) {
+            if (p < len && !is_target[p] && qjs_jit_decode_inc_loc_any(buf, p, len, is_target, i_idx, &sz)) {
+                p += sz;
+                int32_t back_t = -1;
+                if (p < len && !is_target[p] && qjs_jit_decode_goto_back(buf, p, &back_t, &sz) &&
+                    back_t == (int32_t)pos && (int32_t)(p + sz) == exit_pc) {
+                    memset(out, 0, sizeof(*out));
+                    out->pc_off = pos;
+                    out->next_pc_off = pos;
+                    out->target_pc = exit_pc;
+                    out->desc = &desc_stencil_loop_add_i;
+                    out->imm32_0 = (int32_t)(((uint32_t)i_idx & 0xffffu) | (((uint32_t)s_idx & 0xffffu) << 16));
+                    out->imm32_1 = lim_val;
+                    out->imm64_0 = (uint64_t)(uintptr_t)&rt->interrupt_handler;
+                    out->imm64_1 = (uint64_t)lim_kind;
+                    return true;
+                }
+            }
+        }
+    }
+
+    #undef STEP_CHECK
+    return false;
+}
+
 static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
 {
     if (!rt->jit_enabled || b->jit_entry || b->jit_failed)
@@ -1539,8 +1873,8 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
         return;
     }
 
-    /* Up to 2x n_insns to accommodate inserted tos_flush transitions */
-    QjsInsnPlan *plans = js_malloc_rt(rt, sizeof(QjsInsnPlan) * (size_t)(n_insns * 2 + 1));
+    /* Up to 3x n_insns to accommodate inserted tos_flush transitions & unboxed loop guards */
+    QjsInsnPlan *plans = js_malloc_rt(rt, sizeof(QjsInsnPlan) * (size_t)(n_insns * 3 + 1));
     uint32_t *pc_to_off = js_malloc_rt(rt, sizeof(uint32_t) * (size_t)len);
     if (!plans || !pc_to_off) {
         js_free_rt(rt, is_target);
@@ -1565,12 +1899,23 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
             tos = 0;
         }
 
+        bool emitted_unboxed_loop = false;
+        if (is_target[pos] && tos == 0) {
+            QjsInsnPlan ul;
+            if (qjs_jit_try_match_unboxed_loop(rt, b, (uint32_t)pos, (uint32_t)len, is_target, &ul)) {
+                plans[n_plans++] = ul;
+                emitted_unboxed_loop = true;
+            }
+        }
+
         QjsInsnPlan tmp;
         uint32_t step = qjs_jit_try_fuse(rt, b, (uint32_t)pos, (uint32_t)len, is_target, &tmp);
         if (step == 0) {
             step = (uint32_t)short_opcode_info(buf[pos]).size;
             qjs_jit_select_stencil(rt, b, (uint32_t)pos, step, &tmp);
         }
+        if (emitted_unboxed_loop)
+            tmp.pc_off = 0xffffffffu; /* keep pc_to_off[pos] pointing at the unboxed loop guard */
 
         if (tos == 1) {
             const QjsStencilDesc *u1 = qjs_jit_tos_s1_to_s1(tmp.desc);
