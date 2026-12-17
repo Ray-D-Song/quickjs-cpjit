@@ -379,6 +379,26 @@ struct JSRuntime {
 
     struct JSStackFrame *current_stack_frame;
 
+    /* Copy-and-Patch JIT / JSShape Polymorphic IC state */
+    uint64_t next_shape_id;
+    uint64_t proto_epoch;
+    bool ic_enabled;
+    bool cpjit_metrics;
+    uint64_t ic_hits;
+    uint64_t ic_misses;
+    uint64_t ic_funcs;
+    uint64_t ic_slots_alloc;
+    struct QjsJitSlab *jit_slabs;
+    void *jit_trampoline;
+    bool jit_enabled;
+    uint64_t jit_compiled_funcs;
+    uint64_t jit_code_bytes;
+    uint64_t jit_compile_ns;
+    uint64_t jit_entries;
+    uint64_t jit_osr_entries;
+    uint64_t jit_bailouts;
+    uint64_t jit_bailout_ops[256];
+
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
 
@@ -446,6 +466,9 @@ typedef struct JSStackFrame {
     JSValue *cur_sp;
     // GC object that owns the frame of a generator or async function, else NULL
     struct JSGCObjectHeader *cur_gc_obj;
+    JSValue jit_ret;
+    JSValue jit_this;
+    struct JSVarRef **jit_var_refs;
 } JSStackFrame;
 
 typedef enum {
@@ -852,6 +875,23 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
+#define QJS_IC_SLOTS 4
+
+typedef struct QjsIcEntry {
+    uint64_t shape_id;      /* receiver shape_id (0 = empty) */
+    uint64_t proto_epoch;   /* 0 = own property; != 0 = prototype property */
+    JSObject *holder;       /* prototype holder (valid iff proto_epoch == rt->proto_epoch) */
+    uint32_t prop_idx;      /* direct index into holder->prop[] or p->prop[] */
+    uint32_t _pad;
+} QjsIcEntry;
+
+typedef struct QjsInlineCache {
+    QjsIcEntry entries[QJS_IC_SLOTS];
+    uint32_t atom;
+    uint32_t next_pc_off;
+    uint8_t next_evict;
+} QjsInlineCache;
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t is_strict_mode : 1;
@@ -888,6 +928,14 @@ typedef struct JSFunctionBytecode {
     int pc2line_len;
     uint8_t *pc2line_buf;
     char *source;
+    QjsInlineCache *ic_table;
+    uint16_t *ic_pc_map;
+    uint16_t ic_count;
+    uint8_t ic_init_done;
+    void *jit_entry;
+    uint32_t *jit_pc_to_off;
+    uint16_t jit_call_count;
+    uint8_t jit_failed;
 } JSFunctionBytecode;
 
 typedef struct JSBoundFunction {
@@ -1112,6 +1160,7 @@ struct JSShape {
     /* hash table of size hash_mask + 1 before the start of the
        structure (see prop_hash_end()). */
     JSGCObjectHeader header;
+    uint64_t shape_id; /* monotonic non-zero ID, refreshed on any shape mutation */
     /* true if the shape is inserted in the shape hash table. If not,
        JSShape.hash is not valid */
     uint32_t is_hashed : 1;
@@ -2365,6 +2414,23 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->gc_obj_list);
     init_list_head(&rt->gc_zero_ref_count_list);
     rt->gc_phase = JS_GC_PHASE_NONE;
+    rt->next_shape_id = 1;
+    rt->proto_epoch = 1;
+    {
+        const char *cpjit_env = getenv("QJS_CPJIT");
+        if (!cpjit_env)
+            cpjit_env = getenv("LEXE_CPJIT");
+        rt->ic_enabled = (!cpjit_env || cpjit_env[0] != '0');
+#if defined(__linux__) && defined(__x86_64__)
+        rt->jit_enabled = (!cpjit_env || (cpjit_env[0] != '0' && strcmp(cpjit_env, "ic") != 0));
+#else
+        rt->jit_enabled = false;
+#endif
+        const char *metrics_env = getenv("QJS_CPJIT_METRICS");
+        if (!metrics_env)
+            metrics_env = getenv("LEXE_CPJIT_METRICS");
+        rt->cpjit_metrics = (metrics_env && metrics_env[0] == '1');
+    }
 
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
     init_list_head(&rt->string_list);
@@ -2684,6 +2750,10 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
         rt->rt_info = s;
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+static void qjs_jit_free_slabs(JSRuntime *rt);
+#endif
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
     struct list_head *el, *el1;
@@ -2691,6 +2761,34 @@ void JS_FreeRuntime(JSRuntime *rt)
     int i;
 
     rt->in_free = true;
+    if (rt->cpjit_metrics) {
+        uint64_t total = rt->ic_hits + rt->ic_misses;
+        double rate = total ? (100.0 * (double)rt->ic_hits / (double)total) : 0.0;
+        fprintf(stderr,
+                "[qjs-cpjit] ic=%d jit=%d compiled=%llu code_bytes=%llu compile_ms=%.3f entries=%llu osr=%llu bailouts=%llu ic_funcs=%llu ic_slots=%llu ic_hits=%llu ic_misses=%llu hit_rate=%.2f%%\n",
+                (int)rt->ic_enabled,
+                (int)rt->jit_enabled,
+                (unsigned long long)rt->jit_compiled_funcs,
+                (unsigned long long)rt->jit_code_bytes,
+                (double)rt->jit_compile_ns / 1e6,
+                (unsigned long long)rt->jit_entries,
+                (unsigned long long)rt->jit_osr_entries,
+                (unsigned long long)rt->jit_bailouts,
+                (unsigned long long)rt->ic_funcs,
+                (unsigned long long)rt->ic_slots_alloc,
+                (unsigned long long)rt->ic_hits,
+                (unsigned long long)rt->ic_misses,
+                rate);
+        for (int op = 0; op < 256; op++) {
+            if (rt->jit_bailout_ops[op] > 0) {
+                fprintf(stderr, "  bailout_op[%d]=%llu\n", op,
+                        (unsigned long long)rt->jit_bailout_ops[op]);
+            }
+        }
+    }
+#if defined(__linux__) && defined(__x86_64__)
+    qjs_jit_free_slabs(rt);
+#endif
     JS_FreeValueRT(rt, rt->current_exception);
 
     list_for_each_safe(el, el1, &rt->job_list) {
@@ -5895,8 +5993,10 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh = get_shape_from_alloc(sh_alloc, hash_size);
     JS_REF_COUNT(sh) = 1;
     add_gc_object(rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
-    if (proto)
+    if (proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, proto));
+        proto->is_prototype = 1;
+    }
     sh->proto = proto;
     // prop_hash_end() depends on prop_hash_mask
     sh->prop_hash_mask = hash_size - 1;
@@ -5907,6 +6007,7 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->deleted_prop_count = 0;
     sh->is_hashed = false;
     sh->prop_hash_seed = rt->prop_hash_seed;
+    sh->shape_id = ++rt->next_shape_id;
     return sh;
 }
 
@@ -5994,6 +6095,7 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     JS_REF_COUNT(sh) = 1;
     add_gc_object(ctx->rt, &sh->header, JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
+    sh->shape_id = ++ctx->rt->next_shape_id;
     if (sh->proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     }
@@ -6176,6 +6278,9 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     sh->prop_size = new_size;
     sh->deleted_prop_count = 0;
     sh->prop_count = j;
+    sh->shape_id = ++ctx->rt->next_shape_id;
+    if (unlikely(p->is_prototype))
+        ctx->rt->proto_epoch++;
 
     p->shape = sh;
     js_free(ctx, get_alloc_from_shape(old_sh));
@@ -6232,6 +6337,9 @@ static int add_shape_property(JSContext *ctx, JSShape **psh,
     h = hash_atom(atom, hash_mask, sh->prop_hash_seed);
     pr->hash_next = prop_hash_end(sh)[-h - 1];
     prop_hash_end(sh)[-h - 1] = sh->prop_count;
+    sh->shape_id = ++rt->next_shape_id;
+    if (unlikely(p && p->is_prototype))
+        rt->proto_epoch++;
     return 0;
 }
 
@@ -7249,6 +7357,8 @@ static void free_object(JSRuntime *rt, JSObject *p)
 
     p->free_mark = 1; /* used to tell the object is invalid when
                          freeing cycles */
+    if (unlikely(p->is_prototype))
+        rt->proto_epoch++;
     /* free all the fields */
     sh = p->shape;
     pr = get_shape_prop(sh);
@@ -10347,6 +10457,7 @@ static JSProperty *add_property(JSContext *ctx,
     JSShape *sh, *new_sh;
 
     if (unlikely(p->is_prototype)) {
+        ctx->rt->proto_epoch++;
         /* track addition of small integer properties to
            Array.prototype and Object.prototype */
         if (unlikely((p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
@@ -11391,6 +11502,9 @@ static int js_shape_prepare_update(JSContext *ctx, JSObject *p,
             sh->is_hashed = false;
         }
     }
+    sh->shape_id = ++ctx->rt->next_shape_id;
+    if (unlikely(p->is_prototype))
+        ctx->rt->proto_epoch++;
     return 0;
 }
 
@@ -18220,6 +18334,36 @@ static bool needs_backtrace(JSValue exc)
     return can_store_error_stack(exc) || can_add_backtrace(exc);
 }
 
+static void qjs_init_ic_table(JSRuntime *rt, JSFunctionBytecode *b);
+#if defined(__linux__) && defined(__x86_64__)
+static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b);
+static inline int64_t qjs_jit_enter(JSRuntime *rt, void *entry, JSContext *ctx,
+                                    JSStackFrame *sf, JSValue *sp,
+                                    JSValue *var_buf, JSValue *arg_buf, JSValue *cpool);
+#endif
+
+static inline void qjs_ic_record(QjsInlineCache *ic, uint64_t shape_id,
+                                 uint64_t proto_epoch, JSObject *holder,
+                                 uint32_t prop_idx)
+{
+    int k;
+    for (k = 0; k < QJS_IC_SLOTS; k++) {
+        if (ic->entries[k].shape_id == 0 || ic->entries[k].shape_id == shape_id) {
+            ic->entries[k].shape_id = shape_id;
+            ic->entries[k].proto_epoch = proto_epoch;
+            ic->entries[k].holder = holder;
+            ic->entries[k].prop_idx = prop_idx;
+            return;
+        }
+    }
+    k = ic->next_evict;
+    ic->next_evict = (uint8_t)((k + 1) & (QJS_IC_SLOTS - 1));
+    ic->entries[k].shape_id = shape_id;
+    ic->entries[k].proto_epoch = proto_epoch;
+    ic->entries[k].holder = holder;
+    ic->entries[k].prop_idx = prop_idx;
+}
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -18320,6 +18464,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     sf->arg_count = argc;
     sf->cur_func = unsafe_unconst(func_obj);
     var_refs = p->u.func.var_refs;
+    sf->jit_this = unsafe_unconst(this_obj);
+    sf->jit_var_refs = var_refs;
 
     local_buf = alloca(alloca_size);
     if (unlikely(arg_allocated_size)) {
@@ -18356,6 +18502,34 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_STEP))
         print_func_name(b);
+#endif
+
+#if defined(__linux__) && defined(__x86_64__)
+    if (likely(rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL)) {
+        if (unlikely(!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)) {
+            qjs_jit_compile_func(rt, b);
+        }
+        if (likely(b->jit_entry != NULL)) {
+            if (unlikely(rt->cpjit_metrics)) rt->jit_entries++;
+            int64_t jit_res = qjs_jit_enter(rt, b->jit_entry, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+            if (likely(jit_res == 0)) {
+                ret_val = sf->jit_ret;
+                sp = sf->cur_sp;
+                goto done;
+            } else if (jit_res > 0) {
+                sp = sf->cur_sp;
+                pc = b->byte_code_buf + (jit_res - 1);
+                if (unlikely(rt->cpjit_metrics)) {
+                    rt->jit_bailouts++;
+                    rt->jit_bailout_ops[*pc]++;
+                }
+                goto restart;
+            } else {
+                sp = sf->cur_sp;
+                goto exception;
+            }
+        }
+    }
 #endif
 
  restart:
@@ -19339,19 +19513,115 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
         CASE(OP_goto):
-            pc += (int32_t)get_u32(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int32_t diff = (int32_t)get_u32(pc);
+                pc += diff;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+#if defined(__linux__) && defined(__x86_64__)
+                if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
+                    if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
+                        qjs_jit_compile_func(rt, b);
+                    if (b->jit_entry && b->jit_pc_to_off) {
+                        uint32_t off = b->jit_pc_to_off[pc - b->byte_code_buf];
+                        if (off != 0xffffffffu) {
+                            if (unlikely(rt->cpjit_metrics)) rt->jit_osr_entries++;
+                            int64_t jit_res = qjs_jit_enter(rt, (uint8_t *)b->jit_entry + off, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+                            if (likely(jit_res == 0)) {
+                                ret_val = sf->jit_ret;
+                                sp = sf->cur_sp;
+                                goto done;
+                            } else if (jit_res > 0) {
+                                sp = sf->cur_sp;
+                                pc = b->byte_code_buf + (jit_res - 1);
+                                if (unlikely(rt->cpjit_metrics)) {
+                                    rt->jit_bailouts++;
+                                    rt->jit_bailout_ops[*pc]++;
+                                }
+                                goto restart;
+                            } else {
+                                sp = sf->cur_sp;
+                                goto exception;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
             BREAK;
         CASE(OP_goto16):
-            pc += (int16_t)get_u16(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int16_t diff = (int16_t)get_u16(pc);
+                pc += diff;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+#if defined(__linux__) && defined(__x86_64__)
+                if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
+                    if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
+                        qjs_jit_compile_func(rt, b);
+                    if (b->jit_entry && b->jit_pc_to_off) {
+                        uint32_t off = b->jit_pc_to_off[pc - b->byte_code_buf];
+                        if (off != 0xffffffffu) {
+                            if (unlikely(rt->cpjit_metrics)) rt->jit_osr_entries++;
+                            int64_t jit_res = qjs_jit_enter(rt, (uint8_t *)b->jit_entry + off, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+                            if (likely(jit_res == 0)) {
+                                ret_val = sf->jit_ret;
+                                sp = sf->cur_sp;
+                                goto done;
+                            } else if (jit_res > 0) {
+                                sp = sf->cur_sp;
+                                pc = b->byte_code_buf + (jit_res - 1);
+                                if (unlikely(rt->cpjit_metrics)) {
+                                    rt->jit_bailouts++;
+                                    rt->jit_bailout_ops[*pc]++;
+                                }
+                                goto restart;
+                            } else {
+                                sp = sf->cur_sp;
+                                goto exception;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
             BREAK;
         CASE(OP_goto8):
-            pc += (int8_t)pc[0];
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            {
+                int8_t diff = (int8_t)pc[0];
+                pc += diff;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+#if defined(__linux__) && defined(__x86_64__)
+                if (diff < 0 && rt->jit_enabled && b->func_kind == JS_FUNC_NORMAL) {
+                    if (!b->jit_entry && !b->jit_failed && ++b->jit_call_count >= 16)
+                        qjs_jit_compile_func(rt, b);
+                    if (b->jit_entry && b->jit_pc_to_off) {
+                        uint32_t off = b->jit_pc_to_off[pc - b->byte_code_buf];
+                        if (off != 0xffffffffu) {
+                            if (unlikely(rt->cpjit_metrics)) rt->jit_osr_entries++;
+                            int64_t jit_res = qjs_jit_enter(rt, (uint8_t *)b->jit_entry + off, ctx, sf, sp, var_buf, arg_buf, b->cpool);
+                            if (likely(jit_res == 0)) {
+                                ret_val = sf->jit_ret;
+                                sp = sf->cur_sp;
+                                goto done;
+                            } else if (jit_res > 0) {
+                                sp = sf->cur_sp;
+                                pc = b->byte_code_buf + (jit_res - 1);
+                                if (unlikely(rt->cpjit_metrics)) {
+                                    rt->jit_bailouts++;
+                                    rt->jit_bailout_ops[*pc]++;
+                                }
+                                goto restart;
+                            } else {
+                                sp = sf->cur_sp;
+                                goto exception;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
             BREAK;
         CASE(OP_if_true):
             {
@@ -19733,16 +20003,54 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue val, obj;
                 JSAtom atom;
-                JSObject *p;
+                JSObject *p, *orig_p;
                 JSProperty *pr;
                 JSShapeProperty *prs;
+                QjsInlineCache *ic = NULL;
+                size_t op_off = (size_t)(pc - 1 - b->byte_code_buf);
 
                 atom = get_u32(pc);
                 pc += 4;
 
                 obj = sp[-1];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
+                    orig_p = p = JS_VALUE_GET_OBJ(obj);
+                    if (unlikely(!b->ic_init_done && rt->ic_enabled))
+                        qjs_init_ic_table(rt, b);
+                    if (likely(b->ic_table != NULL)) {
+                        uint16_t ic_idx = b->ic_pc_map[op_off];
+                        if (likely(ic_idx != 0)) {
+                            uint64_t sid = p->shape->shape_id;
+                            ic = &b->ic_table[ic_idx - 1];
+                            QjsIcEntry *e = &ic->entries[0];
+                            if (likely(e->shape_id == sid)) {
+                                if (likely(e->proto_epoch == 0)) {
+                                    val = js_dup(p->prop[e->prop_idx].u.value);
+                                    if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                    goto get_field_done;
+                                } else if (likely(e->proto_epoch == rt->proto_epoch)) {
+                                    val = js_dup(e->holder->prop[e->prop_idx].u.value);
+                                    if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                    goto get_field_done;
+                                }
+                            }
+                            for (int k = 1; k < QJS_IC_SLOTS; k++) {
+                                e = &ic->entries[k];
+                                if (e->shape_id == sid) {
+                                    if (likely(e->proto_epoch == 0)) {
+                                        val = js_dup(p->prop[e->prop_idx].u.value);
+                                        if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                        goto get_field_done;
+                                    } else if (likely(e->proto_epoch == rt->proto_epoch)) {
+                                        val = js_dup(e->holder->prop[e->prop_idx].u.value);
+                                        if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                        goto get_field_done;
+                                    }
+                                }
+                            }
+                            if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
+                        }
+                    }
                     for(;;) {
                         prs = find_own_property(&pr, p, atom);
                         if (prs) {
@@ -19750,6 +20058,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             if (unlikely(prs->flags & JS_PROP_TMASK))
                                 goto get_field_slow_path;
                             val = js_dup(pr->u.value);
+                            if (likely(ic != NULL)) {
+                                if (p == orig_p) {
+                                    qjs_ic_record(ic, orig_p->shape->shape_id, 0, NULL,
+                                                  (uint32_t)(pr - p->prop));
+                                } else {
+                                    qjs_ic_record(ic, orig_p->shape->shape_id,
+                                                  rt->proto_epoch, p,
+                                                  (uint32_t)(pr - p->prop));
+                                }
+                            }
                             break;
                         }
                         if (unlikely(p->is_exotic)) {
@@ -19772,6 +20090,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (unlikely(JS_IsException(val)))
                         goto exception;
                 }
+            get_field_done:
                 JS_FreeValue(ctx, sp[-1]);
                 sp[-1] = val;
             }
@@ -19781,16 +20100,54 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             {
                 JSValue val, obj;
                 JSAtom atom;
-                JSObject *p;
+                JSObject *p, *orig_p;
                 JSProperty *pr;
                 JSShapeProperty *prs;
+                QjsInlineCache *ic = NULL;
+                size_t op_off = (size_t)(pc - 1 - b->byte_code_buf);
 
                 atom = get_u32(pc);
                 pc += 4;
 
                 obj = sp[-1];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
-                    p = JS_VALUE_GET_OBJ(obj);
+                    orig_p = p = JS_VALUE_GET_OBJ(obj);
+                    if (unlikely(!b->ic_init_done && rt->ic_enabled))
+                        qjs_init_ic_table(rt, b);
+                    if (likely(b->ic_table != NULL)) {
+                        uint16_t ic_idx = b->ic_pc_map[op_off];
+                        if (likely(ic_idx != 0)) {
+                            uint64_t sid = p->shape->shape_id;
+                            ic = &b->ic_table[ic_idx - 1];
+                            QjsIcEntry *e = &ic->entries[0];
+                            if (likely(e->shape_id == sid)) {
+                                if (likely(e->proto_epoch == 0)) {
+                                    val = js_dup(p->prop[e->prop_idx].u.value);
+                                    if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                    goto get_field2_done;
+                                } else if (likely(e->proto_epoch == rt->proto_epoch)) {
+                                    val = js_dup(e->holder->prop[e->prop_idx].u.value);
+                                    if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                    goto get_field2_done;
+                                }
+                            }
+                            for (int k = 1; k < QJS_IC_SLOTS; k++) {
+                                e = &ic->entries[k];
+                                if (e->shape_id == sid) {
+                                    if (likely(e->proto_epoch == 0)) {
+                                        val = js_dup(p->prop[e->prop_idx].u.value);
+                                        if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                        goto get_field2_done;
+                                    } else if (likely(e->proto_epoch == rt->proto_epoch)) {
+                                        val = js_dup(e->holder->prop[e->prop_idx].u.value);
+                                        if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                        goto get_field2_done;
+                                    }
+                                }
+                            }
+                            if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
+                        }
+                    }
                     for(;;) {
                         prs = find_own_property(&pr, p, atom);
                         if (prs) {
@@ -19798,6 +20155,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             if (unlikely(prs->flags & JS_PROP_TMASK))
                                 goto get_field2_slow_path;
                             val = js_dup(pr->u.value);
+                            if (likely(ic != NULL)) {
+                                if (p == orig_p) {
+                                    qjs_ic_record(ic, orig_p->shape->shape_id, 0, NULL,
+                                                  (uint32_t)(pr - p->prop));
+                                } else {
+                                    qjs_ic_record(ic, orig_p->shape->shape_id,
+                                                  rt->proto_epoch, p,
+                                                  (uint32_t)(pr - p->prop));
+                                }
+                            }
                             break;
                         }
                         if (unlikely(p->is_exotic)) {
@@ -19820,6 +20187,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (unlikely(JS_IsException(val)))
                         goto exception;
                 }
+            get_field2_done:
                 *sp++ = val;
             }
             BREAK;
@@ -19832,6 +20200,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 JSObject *p;
                 JSProperty *pr;
                 JSShapeProperty *prs;
+                QjsInlineCache *ic = NULL;
+                size_t op_off = (size_t)(pc - 1 - b->byte_code_buf);
 
                 atom = get_u32(pc);
                 pc += 4;
@@ -19839,12 +20209,44 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 obj = sp[-2];
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                     p = JS_VALUE_GET_OBJ(obj);
+                    if (unlikely(!b->ic_init_done && rt->ic_enabled))
+                        qjs_init_ic_table(rt, b);
+                    if (likely(b->ic_table != NULL)) {
+                        uint16_t ic_idx = b->ic_pc_map[op_off];
+                        if (likely(ic_idx != 0)) {
+                            uint64_t sid = p->shape->shape_id;
+                            ic = &b->ic_table[ic_idx - 1];
+                            QjsIcEntry *e = &ic->entries[0];
+                            if (likely(e->shape_id == sid)) {
+                                set_value(ctx, &p->prop[e->prop_idx].u.value, sp[-1]);
+                                if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                JS_FreeValue(ctx, obj);
+                                sp -= 2;
+                                BREAK;
+                            }
+                            for (int k = 1; k < QJS_IC_SLOTS; k++) {
+                                e = &ic->entries[k];
+                                if (e->shape_id == sid) {
+                                    set_value(ctx, &p->prop[e->prop_idx].u.value, sp[-1]);
+                                    if (unlikely(rt->cpjit_metrics)) rt->ic_hits++;
+                                    JS_FreeValue(ctx, obj);
+                                    sp -= 2;
+                                    BREAK;
+                                }
+                            }
+                            if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
+                        }
+                    }
                     prs = find_own_property(&pr, p, atom);
                     if (!prs)
                         goto put_field_slow_path;
                     if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
                                               JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
                         /* fast path */
+                        if (likely(ic != NULL)) {
+                            qjs_ic_record(ic, p->shape->shape_id, 0, NULL,
+                                          (uint32_t)(pr - p->prop));
+                        }
                         set_value(ctx, &pr->u.value, sp[-1]);
                     } else {
                         goto put_field_slow_path;
@@ -22675,6 +23077,62 @@ static const JSOpCode opcode_info[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
 #define short_opcode_info(op)           \
     opcode_info[(op) >= OP_TEMP_START ? \
                 (op) + (OP_TEMP_END - OP_TEMP_START) : (op)]
+
+static void qjs_init_ic_table(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    int pos = 0, len = b->byte_code_len;
+    const uint8_t *buf = b->byte_code_buf;
+    uint16_t count = 0;
+
+    b->ic_init_done = 1;
+    if (!buf || len <= 0 || len > 65535)
+        return;
+
+    while (pos < len) {
+        uint8_t op = buf[pos];
+        int sz = short_opcode_info(op).size;
+        if (sz <= 0)
+            return;
+        if (op == OP_get_field || op == OP_get_field2 || op == OP_put_field) {
+            if (count == 65534)
+                return;
+            count++;
+        }
+        pos += sz;
+    }
+    if (count == 0)
+        return;
+
+    uint16_t *pc_map = js_mallocz_rt(rt, sizeof(uint16_t) * (size_t)len);
+    if (!pc_map)
+        return;
+    QjsInlineCache *table = js_mallocz_rt(rt, sizeof(QjsInlineCache) * (size_t)count);
+    if (!table) {
+        js_free_rt(rt, pc_map);
+        return;
+    }
+
+    pos = 0;
+    uint16_t idx = 1;
+    while (pos < len) {
+        uint8_t op = buf[pos];
+        int sz = short_opcode_info(op).size;
+        if (op == OP_get_field || op == OP_get_field2 || op == OP_put_field) {
+            table[idx - 1].atom = get_u32(buf + pos + 1);
+            table[idx - 1].next_pc_off = (uint32_t)(pos + sz);
+            pc_map[pos] = idx++;
+        }
+        pos += sz;
+    }
+
+    b->ic_pc_map = pc_map;
+    b->ic_table = table;
+    b->ic_count = count;
+    rt->ic_funcs++;
+    rt->ic_slots_alloc += count;
+}
+
+#include "qjs_jit.h"
 
 static void json_free_token(JSParseState *s, JSToken *token) {
     // Only free actual allocated values
@@ -37545,6 +38003,9 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
     js_free_rt(rt, b->source);
+    js_free_rt(rt, b->ic_table);
+    js_free_rt(rt, b->ic_pc_map);
+    js_free_rt(rt, b->jit_pc_to_off);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
