@@ -1128,17 +1128,29 @@ int64_t STENCIL_CC stencil_get_field(STENCIL_ARGS) {
 
 int64_t STENCIL_CC stencil_get_field_mono(STENCIL_ARGS) {
     QjsJitVal obj = sp[-1];
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
     if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
         void *p = obj.u.ptr;
-        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+        if (LIKELY(sid == IMM64_0())) {
             QjsJitVal val = OBJ_PROP(p)[uimm16_0()];
             dup_val_inline(val);
             free_val_inline(ctx, obj, HELPER_1(FreeValFn));
             sp[-1] = val;
             NEXT();
         }
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+            QjsJitIcEntry *e = &ic->entries[k];
+            if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+                QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+                dup_val_inline(val);
+                free_val_inline(ctx, obj, HELPER_1(FreeValFn));
+                sp[-1] = val;
+                NEXT();
+            }
+        }
     }
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1238,9 +1250,11 @@ int64_t STENCIL_CC stencil_put_field(STENCIL_ARGS) {
 
 int64_t STENCIL_CC stencil_put_field_mono(STENCIL_ARGS) {
     QjsJitVal obj = sp[-2];
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
     if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
         void *p = obj.u.ptr;
-        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+        if (LIKELY(sid == IMM64_0())) {
             QjsJitVal *slot = &OBJ_PROP(p)[uimm16_0()];
             QjsJitVal old = *slot;
             *slot = sp[-1];
@@ -1250,8 +1264,21 @@ int64_t STENCIL_CC stencil_put_field_mono(STENCIL_ARGS) {
             sp -= 2;
             NEXT();
         }
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+            QjsJitIcEntry *e = &ic->entries[k];
+            if (e->shape_id == sid) {
+                QjsJitVal *slot = &OBJ_PROP(p)[e->prop_idx];
+                QjsJitVal old = *slot;
+                *slot = sp[-1];
+                FreeValFn f = HELPER_1(FreeValFn);
+                free_val_inline(ctx, old, f);
+                free_val_inline(ctx, obj, f);
+                sp -= 2;
+                NEXT();
+            }
+        }
     }
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 2;
         return -1;
     }
@@ -1612,17 +1639,28 @@ int64_t STENCIL_CC stencil_define_field_s1(STENCIL_ARGS) {
 
 int64_t STENCIL_CC stencil_get_field_mono_s1(STENCIL_ARGS) {
     QjsJitVal obj = TOS_VAL();
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
     if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
         void *p = obj.u.ptr;
-        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+        if (LIKELY(sid == IMM64_0())) {
             QjsJitVal val = OBJ_PROP(p)[uimm16_0()];
             dup_val_inline(val);
             free_val_inline(ctx, obj, HELPER_1(FreeValFn));
             NEXT_TOS(val);
         }
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+            QjsJitIcEntry *e = &ic->entries[k];
+            if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+                QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+                dup_val_inline(val);
+                free_val_inline(ctx, obj, HELPER_1(FreeValFn));
+                NEXT_TOS(val);
+            }
+        }
     }
     FLUSH_TOS();
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1633,9 +1671,11 @@ int64_t STENCIL_CC stencil_get_field_mono_s1(STENCIL_ARGS) {
 int64_t STENCIL_CC stencil_put_field_mono_s1(STENCIL_ARGS) {
     QjsJitVal obj = sp[-1];
     QjsJitVal val = TOS_VAL();
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
     if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
         void *p = obj.u.ptr;
-        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+        if (LIKELY(sid == IMM64_0())) {
             QjsJitVal *slot = &OBJ_PROP(p)[uimm16_0()];
             QjsJitVal old = *slot;
             *slot = val;
@@ -1645,9 +1685,22 @@ int64_t STENCIL_CC stencil_put_field_mono_s1(STENCIL_ARGS) {
             sp--;
             NEXT();
         }
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+            QjsJitIcEntry *e = &ic->entries[k];
+            if (e->shape_id == sid) {
+                QjsJitVal *slot = &OBJ_PROP(p)[e->prop_idx];
+                QjsJitVal old = *slot;
+                *slot = val;
+                FreeValFn f = HELPER_1(FreeValFn);
+                free_val_inline(ctx, old, f);
+                free_val_inline(ctx, obj, f);
+                sp--;
+                NEXT();
+            }
+        }
     }
     FLUSH_TOS();
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 2;
         return -1;
     }
@@ -1662,17 +1715,29 @@ int64_t STENCIL_CC stencil_push_this_get_field_mono(STENCIL_ARGS) {
         return (int64_t)uimm16_0() + 1;
     }
     void *p = obj.u.ptr;
-    if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+    uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+    if (LIKELY(sid == IMM64_0())) {
         QjsJitVal val = OBJ_PROP(p)[uimm16_1()];
         dup_val_inline(val);
         sp[0] = val;
         sp++;
         NEXT();
     }
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
+    for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+        QjsJitIcEntry *e = &ic->entries[k];
+        if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+            QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+            dup_val_inline(val);
+            sp[0] = val;
+            sp++;
+            NEXT();
+        }
+    }
     dup_val_inline(obj);
     sp[0] = obj;
     sp++;
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1686,15 +1751,25 @@ int64_t STENCIL_CC stencil_push_this_get_field_mono_tos(STENCIL_ARGS) {
         return (int64_t)uimm16_0() + 1;
     }
     void *p = obj.u.ptr;
-    if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+    uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+    if (LIKELY(sid == IMM64_0())) {
         QjsJitVal val = OBJ_PROP(p)[uimm16_1()];
         dup_val_inline(val);
         NEXT_TOS(val);
     }
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
+    for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+        QjsJitIcEntry *e = &ic->entries[k];
+        if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+            QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+            dup_val_inline(val);
+            NEXT_TOS(val);
+        }
+    }
     dup_val_inline(obj);
     sp[0] = obj;
     sp++;
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1710,15 +1785,25 @@ int64_t STENCIL_CC stencil_push_this_get_field_mono_s1(STENCIL_ARGS) {
         return (int64_t)uimm16_0() + 1;
     }
     void *p = obj.u.ptr;
-    if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+    uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+    if (LIKELY(sid == IMM64_0())) {
         QjsJitVal val = OBJ_PROP(p)[uimm16_1()];
         dup_val_inline(val);
         NEXT_TOS(val);
     }
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
+    for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+        QjsJitIcEntry *e = &ic->entries[k];
+        if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+            QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+            dup_val_inline(val);
+            NEXT_TOS(val);
+        }
+    }
     dup_val_inline(obj);
     sp[0] = obj;
     sp++;
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1728,20 +1813,32 @@ int64_t STENCIL_CC stencil_push_this_get_field_mono_s1(STENCIL_ARGS) {
 
 int64_t STENCIL_CC stencil_get_loc_get_field_mono(STENCIL_ARGS) {
     QjsJitVal obj = vars[uimm16_0()];
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
     if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
         void *p = obj.u.ptr;
-        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+        if (LIKELY(sid == IMM64_0())) {
             QjsJitVal val = OBJ_PROP(p)[uimm16_1()];
             dup_val_inline(val);
             sp[0] = val;
             sp++;
             NEXT();
         }
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+            QjsJitIcEntry *e = &ic->entries[k];
+            if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+                QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+                dup_val_inline(val);
+                sp[0] = val;
+                sp++;
+                NEXT();
+            }
+        }
     }
     dup_val_inline(obj);
     sp[0] = obj;
     sp++;
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1750,18 +1847,28 @@ int64_t STENCIL_CC stencil_get_loc_get_field_mono(STENCIL_ARGS) {
 
 int64_t STENCIL_CC stencil_get_loc_get_field_mono_tos(STENCIL_ARGS) {
     QjsJitVal obj = vars[uimm16_0()];
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
     if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
         void *p = obj.u.ptr;
-        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+        if (LIKELY(sid == IMM64_0())) {
             QjsJitVal val = OBJ_PROP(p)[uimm16_1()];
             dup_val_inline(val);
             NEXT_TOS(val);
+        }
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+            QjsJitIcEntry *e = &ic->entries[k];
+            if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+                QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+                dup_val_inline(val);
+                NEXT_TOS(val);
+            }
         }
     }
     dup_val_inline(obj);
     sp[0] = obj;
     sp++;
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1772,18 +1879,28 @@ int64_t STENCIL_CC stencil_get_loc_get_field_mono_tos(STENCIL_ARGS) {
 int64_t STENCIL_CC stencil_get_loc_get_field_mono_s1(STENCIL_ARGS) {
     FLUSH_TOS();
     QjsJitVal obj = vars[uimm16_0()];
+    QjsJitIc *ic = (QjsJitIc *)IMM64_1();
     if (LIKELY(obj.tag == QJS_TAG_OBJECT)) {
         void *p = obj.u.ptr;
-        if (LIKELY(SHAPE_ID(OBJ_SHAPE(p)) == IMM64_0())) {
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p));
+        if (LIKELY(sid == IMM64_0())) {
             QjsJitVal val = OBJ_PROP(p)[uimm16_1()];
             dup_val_inline(val);
             NEXT_TOS(val);
+        }
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) {
+            QjsJitIcEntry *e = &ic->entries[k];
+            if (e->shape_id == sid && LIKELY(e->proto_epoch == 0)) {
+                QjsJitVal val = OBJ_PROP(p)[e->prop_idx];
+                dup_val_inline(val);
+                NEXT_TOS(val);
+            }
         }
     }
     dup_val_inline(obj);
     sp[0] = obj;
     sp++;
-    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_1()) < 0)) {
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, ic) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
