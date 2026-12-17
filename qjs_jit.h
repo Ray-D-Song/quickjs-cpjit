@@ -426,7 +426,7 @@ static int qjs_jit_h_get_field_slow(JSContext *ctx, JSStackFrame *sf, JSValue *s
     JSAtom atom = (JSAtom)ic->atom;
     uint32_t pc_off = ic->next_pc_off;
     JSValue obj = sp[-1], val;
-    if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
+    if (unlikely(rt->cpjit_metrics)) rt->jit_ic_misses++;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
         JSObject *orig_p = JS_VALUE_GET_OBJ(obj);
         JSObject *p = orig_p;
@@ -478,7 +478,7 @@ static int qjs_jit_h_get_field2_slow(JSContext *ctx, JSStackFrame *sf, JSValue *
     JSAtom atom = (JSAtom)ic->atom;
     uint32_t pc_off = ic->next_pc_off;
     JSValue obj = sp[-1], val;
-    if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
+    if (unlikely(rt->cpjit_metrics)) rt->jit_ic_misses++;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
         JSObject *orig_p = JS_VALUE_GET_OBJ(obj);
         JSObject *p = orig_p;
@@ -527,7 +527,7 @@ static int qjs_jit_h_put_field_slow(JSContext *ctx, JSStackFrame *sf, JSValue *s
     JSAtom atom = (JSAtom)ic->atom;
     uint32_t pc_off = ic->next_pc_off;
     JSValue obj = sp[-2];
-    if (unlikely(rt->cpjit_metrics)) rt->ic_misses++;
+    if (unlikely(rt->cpjit_metrics)) rt->jit_ic_misses++;
     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         JSProperty *pr;

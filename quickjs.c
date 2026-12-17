@@ -397,6 +397,7 @@ struct JSRuntime {
     uint64_t jit_entries;
     uint64_t jit_osr_entries;
     uint64_t jit_bailouts;
+    uint64_t jit_ic_misses;
     uint64_t jit_bailout_ops[256];
 
     JSInterruptHandler *interrupt_handler;
@@ -2767,7 +2768,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         uint64_t total = rt->ic_hits + rt->ic_misses;
         double rate = total ? (100.0 * (double)rt->ic_hits / (double)total) : 0.0;
         fprintf(stderr,
-                "[qjs-cpjit] ic=%d jit=%d compiled=%llu code_bytes=%llu compile_ms=%.3f entries=%llu osr=%llu bailouts=%llu ic_funcs=%llu ic_slots=%llu ic_hits=%llu ic_misses=%llu hit_rate=%.2f%%\n",
+                "[qjs-cpjit] ic=%d jit=%d compiled=%llu code_bytes=%llu compile_ms=%.3f entries=%llu osr=%llu bailouts=%llu ic_funcs=%llu ic_slots=%llu ic_interp_hits=%llu ic_interp_misses=%llu interp_hit_rate=%.2f%% jit_ic_misses=%llu\n",
                 (int)rt->ic_enabled,
                 (int)rt->jit_enabled,
                 (unsigned long long)rt->jit_compiled_funcs,
@@ -2780,7 +2781,8 @@ void JS_FreeRuntime(JSRuntime *rt)
                 (unsigned long long)rt->ic_slots_alloc,
                 (unsigned long long)rt->ic_hits,
                 (unsigned long long)rt->ic_misses,
-                rate);
+                rate,
+                (unsigned long long)rt->jit_ic_misses);
         for (int op = 0; op < 256; op++) {
             if (rt->jit_bailout_ops[op] > 0) {
                 fprintf(stderr, "  bailout_op[%d]=%llu\n", op,
