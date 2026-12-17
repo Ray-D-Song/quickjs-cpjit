@@ -936,6 +936,7 @@ typedef struct JSFunctionBytecode {
     uint32_t *jit_pc_to_off;
     uint16_t jit_call_count;
     uint8_t jit_failed;
+    uint8_t jit_flags;
 } JSFunctionBytecode;
 
 typedef struct JSBoundFunction {

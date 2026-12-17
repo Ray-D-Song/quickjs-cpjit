@@ -36,6 +36,8 @@ _Static_assert(JS_CLASS_FLOAT64_ARRAY == QJS_CLASS_FLOAT64_ARRAY, "JS_CLASS_FLOA
 #define QJS_JIT_SLAB_SIZE       (256u * 1024u)
 #define QJS_JIT_MAX_CODE_BYTES  (16u * 1024u * 1024u)
 #define QJS_JIT_CALL_THRESHOLD  16
+#define QJS_JIT_FLAG_FAST_CALL      (1u << 0)
+#define QJS_JIT_FLAG_NEEDS_OBJ_THIS (1u << 1)
 
 typedef struct QjsJitSlab {
     struct QjsJitSlab *next;
@@ -483,17 +485,123 @@ static int qjs_jit_h_get_length_slow(JSContext *ctx, JSStackFrame *sf, JSValue *
     return 0;
 }
 
+static int qjs_jit_h_inc_loc_slow(JSContext *ctx, JSStackFrame *sf, JSValue *vars,
+                                  uint32_t idx, uint32_t pc_off)
+{
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    JSValue op1 = js_dup(vars[idx]);
+    if (js_unary_arith_slow(ctx, &op1 + 1, OP_inc))
+        return -1;
+    set_value(ctx, &vars[idx], op1);
+    return 0;
+}
+
+static int qjs_jit_h_dec_loc_slow(JSContext *ctx, JSStackFrame *sf, JSValue *vars,
+                                  uint32_t idx, uint32_t pc_off)
+{
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    JSValue op1 = js_dup(vars[idx]);
+    if (js_unary_arith_slow(ctx, &op1 + 1, OP_dec))
+        return -1;
+    set_value(ctx, &vars[idx], op1);
+    return 0;
+}
+
+static int qjs_jit_h_add_loc_slow(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
+                                  uint32_t idx, uint32_t pc_off)
+{
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+    JSValue tmp[2] = { js_dup(sf->var_buf[idx]), sp[-1] };
+    if (js_add_slow(ctx, tmp + 2))
+        return -1;
+    set_value(ctx, &sf->var_buf[idx], tmp[0]);
+    return 0;
+}
+
+/* Lightweight JIT-to-JIT fast call: bypasses JS_CallInternal for hot compiled JS functions */
+static inline int qjs_jit_fast_call(JSContext *ctx, JSStackFrame *caller_sf,
+                                    JSValue func_obj, JSValue this_obj,
+                                    uint32_t argc, JSValue *call_argv,
+                                    JSValue *ret_out)
+{
+    if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT))
+        return 1;
+    JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+    if (unlikely(p->class_id != JS_CLASS_BYTECODE_FUNCTION))
+        return 1;
+    JSFunctionBytecode *b = p->u.func.function_bytecode;
+    if (unlikely(!(b->jit_flags & QJS_JIT_FLAG_FAST_CALL)))
+        return 1;
+    if (unlikely((int)argc < b->arg_count))
+        return 1;
+    if (unlikely((b->jit_flags & QJS_JIT_FLAG_NEEDS_OBJ_THIS) &&
+                 JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT))
+        return 1;
+    JSRuntime *rt = ctx->rt;
+    if (unlikely(rt->interrupt_handler != NULL))
+        return 1;
+
+    JSStackFrame child_sf;
+    JSValue local_buf[32];
+    if (unlikely(js_check_stack_overflow(rt, sizeof(child_sf) + sizeof(local_buf))))
+        return 1;
+
+    child_sf.prev_frame = caller_sf;
+    child_sf.cur_func = func_obj;
+    child_sf.arg_buf = call_argv;
+    child_sf.var_buf = local_buf;
+    child_sf.arg_count = (int)argc;
+    child_sf.var_ref_count = 0;
+    child_sf.is_strict_mode = b->is_strict_mode;
+    child_sf.is_constructor = 0;
+    child_sf.cur_gc_obj = NULL;
+    child_sf.cur_pc = NULL;
+    child_sf.jit_this = this_obj;
+    child_sf.jit_var_refs = p->u.func.var_refs;
+
+    int vc = b->var_count;
+    for (int i = 0; i < vc; i++)
+        local_buf[i] = JS_UNDEFINED;
+
+    rt->current_stack_frame = &child_sf;
+    if (unlikely(rt->cpjit_metrics)) rt->jit_entries++;
+    int64_t jit_res = qjs_jit_enter(rt, b->jit_entry, b->realm, &child_sf,
+                                    local_buf + vc, local_buf, call_argv, b->cpool);
+    rt->current_stack_frame = caller_sf;
+
+    JSValue *end_sp = child_sf.cur_sp;
+    for (JSValue *pv = local_buf; pv < end_sp; pv++) {
+        if (JS_VALUE_HAS_REF_COUNT(*pv))
+            JS_FreeValueRT(rt, *pv);
+    }
+
+    if (likely(jit_res == 0)) {
+        *ret_out = child_sf.jit_ret;
+        return 0;
+    }
+    return -1;
+}
+
 static int qjs_jit_h_call(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
                           uint32_t argc, uint32_t pc_off)
 {
     JSValue *call_argv = sp - argc;
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
-    JSValue ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
-                                      JS_UNDEFINED, (int)argc, vc(call_argv), 0);
-    if (unlikely(JS_IsException(ret_val)))
-        return -1;
-    for (int i = -1; i < (int)argc; i++)
-        JS_FreeValue(ctx, call_argv[i]);
+    JSValue ret_val;
+    int fc = qjs_jit_fast_call(ctx, sf, call_argv[-1], JS_UNDEFINED, argc, call_argv, &ret_val);
+    if (unlikely(fc != 0)) {
+        if (fc < 0)
+            return -1;
+        ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
+                                  JS_UNDEFINED, (int)argc, vc(call_argv), 0);
+        if (unlikely(JS_IsException(ret_val)))
+            return -1;
+    }
+    JSRuntime *rt = ctx->rt;
+    for (int i = -1; i < (int)argc; i++) {
+        if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
+            JS_FreeValueRT(rt, call_argv[i]);
+    }
     call_argv[-1] = ret_val;
     return 0;
 }
@@ -503,12 +611,21 @@ static int qjs_jit_h_call_method(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
 {
     JSValue *call_argv = sp - argc;
     sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
-    JSValue ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
-                                      JS_UNDEFINED, (int)argc, vc(call_argv), 0);
-    if (unlikely(JS_IsException(ret_val)))
-        return -1;
-    for (int i = -2; i < (int)argc; i++)
-        JS_FreeValue(ctx, call_argv[i]);
+    JSValue ret_val;
+    int fc = qjs_jit_fast_call(ctx, sf, call_argv[-1], call_argv[-2], argc, call_argv, &ret_val);
+    if (unlikely(fc != 0)) {
+        if (fc < 0)
+            return -1;
+        ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
+                                  JS_UNDEFINED, (int)argc, vc(call_argv), 0);
+        if (unlikely(JS_IsException(ret_val)))
+            return -1;
+    }
+    JSRuntime *rt = ctx->rt;
+    for (int i = -2; i < (int)argc; i++) {
+        if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
+            JS_FreeValueRT(rt, call_argv[i]);
+    }
     call_argv[-2] = ret_val;
     return 0;
 }
@@ -713,11 +830,14 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
         p->desc = &desc_stencil_xor; p->imm32_0 = (int32_t)p->next_pc_off;
         p->helper_0 = (void *)qjs_jit_h_xor_slow; return;
     case OP_inc_loc:
-        p->desc = &desc_stencil_inc_loc; p->imm32_0 = buf[pos + 1]; p->imm32_1 = (int32_t)pos; return;
+        p->desc = &desc_stencil_inc_loc; p->imm32_0 = buf[pos + 1]; p->imm32_1 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_inc_loc_slow; return;
     case OP_dec_loc:
-        p->desc = &desc_stencil_dec_loc; p->imm32_0 = buf[pos + 1]; p->imm32_1 = (int32_t)pos; return;
+        p->desc = &desc_stencil_dec_loc; p->imm32_0 = buf[pos + 1]; p->imm32_1 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_dec_loc_slow; return;
     case OP_add_loc:
-        p->desc = &desc_stencil_add_loc; p->imm32_0 = buf[pos + 1]; p->imm32_1 = (int32_t)pos; return;
+        p->desc = &desc_stencil_add_loc; p->imm32_0 = buf[pos + 1]; p->imm32_1 = (int32_t)p->next_pc_off;
+        p->helper_0 = (void *)qjs_jit_h_add_loc_slow; return;
 
     case OP_lt:
         p->desc = &desc_stencil_lt; p->imm32_0 = (int32_t)p->next_pc_off;
@@ -1281,6 +1401,8 @@ static const QjsStencilDesc *qjs_jit_tos_s0_to_s1(const QjsStencilDesc *d)
     if (d == &desc_stencil_get_arg_get_loc_get_array_el) return &desc_stencil_get_arg_get_loc_get_array_el_tos;
     if (d == &desc_stencil_get_loc_push_i32_add) return &desc_stencil_get_loc_push_i32_add_tos;
     if (d == &desc_stencil_get_loc_push_i32_sub) return &desc_stencil_get_loc_push_i32_sub_tos;
+    if (d == &desc_stencil_call) return &desc_stencil_call_tos;
+    if (d == &desc_stencil_call_method) return &desc_stencil_call_method_tos;
     return NULL;
 }
 
@@ -1507,14 +1629,34 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
         cur_off += pl->emit_len;
     }
 
-    /* Validate all branch targets */
+    /* Validate all branch targets & check fast-call eligibility */
+    bool can_fast_call = (b->func_kind == JS_FUNC_NORMAL &&
+                          b->var_ref_count == 0 &&
+                          (b->var_count + b->stack_size) <= 32);
+    bool needs_obj_this = false;
     for (int i = 0; i < n_plans; i++) {
+        const QjsStencilDesc *d = plans[i].desc;
         if (plans[i].target_pc >= 0) {
             if (plans[i].target_pc >= len || pc_to_off[plans[i].target_pc] == 0xffffffffu) {
                 js_free_rt(rt, plans);
                 js_free_rt(rt, pc_to_off);
                 b->jit_failed = 1;
                 return;
+            }
+        }
+        if (can_fast_call) {
+            if (d == &desc_stencil_bailout ||
+                d == &desc_stencil_get_loc_check || d == &desc_stencil_put_loc_check ||
+                d == &desc_stencil_neg || d == &desc_stencil_neg_s1 ||
+                d == &desc_stencil_not || d == &desc_stencil_not_s1 ||
+                d == &desc_stencil_inc || d == &desc_stencil_inc_s1 ||
+                d == &desc_stencil_dec || d == &desc_stencil_dec_s1 ||
+                d == &desc_stencil_post_inc || d == &desc_stencil_post_dec) {
+                can_fast_call = false;
+            } else if (d == &desc_stencil_push_this || d == &desc_stencil_push_this_tos ||
+                       d == &desc_stencil_push_this_get_field || d == &desc_stencil_push_this_get_field_tos ||
+                       d == &desc_stencil_push_this_get_field_s1 || d == &desc_stencil_push_this_get_field2) {
+                needs_obj_this = true;
             }
         }
     }
@@ -1594,6 +1736,12 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
 
     b->jit_entry = base;
     b->jit_pc_to_off = pc_to_off;
+    b->jit_flags = 0;
+    if (can_fast_call) {
+        b->jit_flags |= QJS_JIT_FLAG_FAST_CALL;
+        if (needs_obj_this)
+            b->jit_flags |= QJS_JIT_FLAG_NEEDS_OBJ_THIS;
+    }
     js_free_rt(rt, plans);
 
     rt->jit_compiled_funcs++;
