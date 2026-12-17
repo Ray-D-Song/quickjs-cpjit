@@ -78,8 +78,8 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            TAG="v0.18.0-cpjit.1"
+            TAG="v0.1.0"
           fi
           chmod +x artifacts/qjs-linux-x86_64 artifacts/qjs-darwin-arm64 artifacts/qjs-darwin-x86_64
-          gh release create "$TAG" artifacts/* --repo "${{ github.repository }}" --title "quickjs-cpjit $TAG" --generate-notes || \
+          gh release create "$TAG" artifacts/* --repo "${{ github.repository }}" --title "$TAG" --generate-notes || \
           gh release upload "$TAG" artifacts/* --repo "${{ github.repository }}" --clobber
