@@ -1511,7 +1511,7 @@ int64_t STENCIL_CC stencil_array_from(STENCIL_ARGS) {
 }
 
 int64_t STENCIL_CC stencil_define_field(STENCIL_ARGS) {
-    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, uimm16_0()) < 0)) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
@@ -1520,7 +1520,7 @@ int64_t STENCIL_CC stencil_define_field(STENCIL_ARGS) {
 }
 
 int64_t STENCIL_CC stencil_push_atom_value(STENCIL_ARGS) {
-    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, uimm16_0()) < 0)) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
         SF_CUR_SP(sf) = sp;
         return -1;
     }
@@ -1535,7 +1535,7 @@ int64_t STENCIL_CC stencil_push_empty_string(STENCIL_ARGS) {
 }
 
 int64_t STENCIL_CC stencil_fclosure(STENCIL_ARGS) {
-    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, uimm16_0()) < 0)) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
         SF_CUR_SP(sf) = sp;
         return -1;
     }
@@ -1600,7 +1600,7 @@ int64_t STENCIL_CC stencil_put_loc_check_s1(STENCIL_ARGS) {
 
 int64_t STENCIL_CC stencil_define_field_s1(STENCIL_ARGS) {
     FLUSH_TOS();
-    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, uimm16_0()) < 0)) {
+    if (UNLIKELY(HELPER_0(AtomOpFn)(ctx, sf, sp, (uint32_t)imm32_0()) < 0)) {
         SF_CUR_SP(sf) = sp - 1;
         return -1;
     }
