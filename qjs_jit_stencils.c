@@ -3205,9 +3205,11 @@ DEF_EQ_BRANCH_OP_S1(neq,        !=, if_true,  1)
 
 /* ==================== Unboxed Hot-Loop Stencils (S0 -> S0) ==================== */
 
-/* Unboxed Int32Array reduction: for (i; i < a.length; i++) s = (s + a[i]) | 0; */
+#define QJS_UNBOXED_CHUNK 65536u
+
+/* Unboxed Int32Array / Uint8Array reduction: for (i; i < a.length; i++) s = (s + a[i]) | 0; */
 int64_t STENCIL_CC stencil_loop_ta_i32_sum(STENCIL_ARGS) {
-    void **int_handler_ptr = (void **)IMM64_0();
+    void *volatile *int_handler_ptr = (void *volatile *)IMM64_0();
     if (UNLIKELY(*int_handler_ptr != NULL))
         NEXT();
     uint32_t packed0 = (uint32_t)imm32_0();
@@ -3222,27 +3224,52 @@ int64_t STENCIL_CC stencil_loop_ta_i32_sum(STENCIL_ARGS) {
                vars[s_idx].tag == QJS_TAG_INT)) {
         void *p = arr.u.ptr;
         int32_t iv = vars[i_idx].u.int32;
-        if (LIKELY(iv >= 0 &&
-                   (OBJ_FLAGS2(p) & QJS_OBJ_FAST_ARRAY_MASK) &&
-                   OBJ_CLASS_ID(p) == QJS_CLASS_INT32_ARRAY)) {
-            const int32_t *data = (const int32_t *)OBJ_ARRAY_PTR(p);
+        if (LIKELY(iv >= 0 && (OBJ_FLAGS2(p) & QJS_OBJ_FAST_ARRAY_MASK))) {
+            uint16_t cid = OBJ_CLASS_ID(p);
             uint32_t n = OBJ_ARRAY_COUNT(p);
             uint32_t u = (uint32_t)iv;
             uint32_t acc = (uint32_t)vars[s_idx].u.int32;
-            for (; u < n; u++) {
-                acc += (uint32_t)data[u];
+            if (cid == QJS_CLASS_INT32_ARRAY) {
+                const int32_t *data = (const int32_t *)OBJ_ARRAY_PTR(p);
+                while (u < n) {
+                    if (UNLIKELY(*int_handler_ptr != NULL)) {
+                        vars[s_idx].u.int32 = (int32_t)acc;
+                        vars[i_idx].u.int32 = (int32_t)u;
+                        NEXT();
+                    }
+                    uint32_t end = u + QJS_UNBOXED_CHUNK;
+                    if (end > n || end < u) end = n;
+                    for (; u < end; u++)
+                        acc += (uint32_t)data[u];
+                }
+                vars[s_idx].u.int32 = (int32_t)acc;
+                vars[i_idx].u.int32 = (int32_t)u;
+                TARGET();
+            } else if (cid == QJS_CLASS_UINT8_ARRAY) {
+                const uint8_t *data = (const uint8_t *)OBJ_ARRAY_PTR(p);
+                while (u < n) {
+                    if (UNLIKELY(*int_handler_ptr != NULL)) {
+                        vars[s_idx].u.int32 = (int32_t)acc;
+                        vars[i_idx].u.int32 = (int32_t)u;
+                        NEXT();
+                    }
+                    uint32_t end = u + QJS_UNBOXED_CHUNK;
+                    if (end > n || end < u) end = n;
+                    for (; u < end; u++)
+                        acc += (uint32_t)data[u];
+                }
+                vars[s_idx].u.int32 = (int32_t)acc;
+                vars[i_idx].u.int32 = (int32_t)u;
+                TARGET();
             }
-            vars[s_idx].u.int32 = (int32_t)acc;
-            vars[i_idx].u.int32 = (int32_t)u;
-            TARGET();
         }
     }
     NEXT();
 }
 
-/* Unboxed Float64Array / Int32Array sum: for (i; i < a.length; i++) s += a[i]; */
+/* Unboxed Float64Array / Float32Array / Int32Array / Uint8Array sum: for (i; i < a.length; i++) s += a[i]; */
 int64_t STENCIL_CC stencil_loop_ta_f64_sum(STENCIL_ARGS) {
-    void **int_handler_ptr = (void **)IMM64_0();
+    void *volatile *int_handler_ptr = (void *volatile *)IMM64_0();
     if (UNLIKELY(*int_handler_ptr != NULL))
         NEXT();
     uint32_t packed0 = (uint32_t)imm32_0();
@@ -3262,23 +3289,98 @@ int64_t STENCIL_CC stencil_loop_ta_f64_sum(STENCIL_ARGS) {
             uint16_t cid = OBJ_CLASS_ID(p);
             uint32_t n = OBJ_ARRAY_COUNT(p);
             uint32_t u = (uint32_t)iv;
-            if (cid == QJS_CLASS_FLOAT64_ARRAY) {
+            if (cid == QJS_CLASS_FLOAT64_ARRAY || cid == QJS_CLASS_FLOAT32_ARRAY ||
+                cid == QJS_CLASS_INT32_ARRAY || cid == QJS_CLASS_UINT8_ARRAY) {
                 if (u < n) {
-                    const double *data = (const double *)OBJ_ARRAY_PTR(p);
                     double acc = (st == QJS_TAG_INT) ? (double)vars[s_idx].u.int32 : vars[s_idx].u.float64;
-                    for (; u < n; u++)
-                        acc += data[u];
+                    void *ptr = OBJ_ARRAY_PTR(p);
+                    while (u < n) {
+                        if (UNLIKELY(*int_handler_ptr != NULL)) {
+                            vars[s_idx].u.float64 = acc;
+                            vars[s_idx].tag = QJS_TAG_FLOAT64;
+                            vars[i_idx].u.int32 = (int32_t)u;
+                            NEXT();
+                        }
+                        uint32_t end = u + QJS_UNBOXED_CHUNK;
+                        if (end > n || end < u) end = n;
+                        if (cid == QJS_CLASS_FLOAT64_ARRAY) {
+                            const double *data = (const double *)ptr;
+                            for (; u < end; u++) acc += data[u];
+                        } else if (cid == QJS_CLASS_FLOAT32_ARRAY) {
+                            const float *data = (const float *)ptr;
+                            for (; u < end; u++) acc += (double)data[u];
+                        } else if (cid == QJS_CLASS_INT32_ARRAY) {
+                            const int32_t *data = (const int32_t *)ptr;
+                            for (; u < end; u++) acc += (double)data[u];
+                        } else {
+                            const uint8_t *data = (const uint8_t *)ptr;
+                            for (; u < end; u++) acc += (double)data[u];
+                        }
+                    }
                     vars[s_idx].u.float64 = acc;
                     vars[s_idx].tag = QJS_TAG_FLOAT64;
                     vars[i_idx].u.int32 = (int32_t)u;
                 }
                 TARGET();
-            } else if (cid == QJS_CLASS_INT32_ARRAY) {
-                if (u < n) {
-                    const int32_t *data = (const int32_t *)OBJ_ARRAY_PTR(p);
+            }
+        }
+    }
+    NEXT();
+}
+
+/* Unboxed 2-array dot product: for (i; i < a.length; i++) s += a[i] * b[i]; */
+int64_t STENCIL_CC stencil_loop_ta_dot(STENCIL_ARGS) {
+    void *volatile *int_handler_ptr = (void *volatile *)IMM64_0();
+    if (UNLIKELY(*int_handler_ptr != NULL))
+        NEXT();
+    uint32_t packed0 = (uint32_t)imm32_0();
+    uint32_t packed1 = (uint32_t)imm32_1();
+    uint64_t packed2 = IMM64_1();
+    uint32_t i_idx = packed0 & 0xffffu;
+    uint32_t s_idx = packed0 >> 16;
+    uint32_t a_idx = packed1 & 0xffffu;
+    uint32_t a_is_arg = packed1 >> 16;
+    uint32_t b_idx = (uint32_t)(packed2 & 0xffffu);
+    uint32_t b_is_arg = (uint32_t)(packed2 >> 16);
+    QjsJitVal arr_a = a_is_arg ? args[a_idx] : vars[a_idx];
+    QjsJitVal arr_b = b_is_arg ? args[b_idx] : vars[b_idx];
+    int64_t st = vars[s_idx].tag;
+    if (LIKELY(arr_a.tag == QJS_TAG_OBJECT && arr_b.tag == QJS_TAG_OBJECT &&
+               vars[i_idx].tag == QJS_TAG_INT &&
+               (st == QJS_TAG_FLOAT64 || st == QJS_TAG_INT))) {
+        void *pa = arr_a.u.ptr, *pb = arr_b.u.ptr;
+        int32_t iv = vars[i_idx].u.int32;
+        if (LIKELY(iv >= 0 &&
+                   (OBJ_FLAGS2(pa) & QJS_OBJ_FAST_ARRAY_MASK) &&
+                   (OBJ_FLAGS2(pb) & QJS_OBJ_FAST_ARRAY_MASK))) {
+            uint16_t ca = OBJ_CLASS_ID(pa), cb = OBJ_CLASS_ID(pb);
+            uint32_t na = OBJ_ARRAY_COUNT(pa), nb = OBJ_ARRAY_COUNT(pb);
+            uint32_t u = (uint32_t)iv;
+            if (ca == cb && na <= nb &&
+                (ca == QJS_CLASS_FLOAT64_ARRAY || ca == QJS_CLASS_FLOAT32_ARRAY || ca == QJS_CLASS_INT32_ARRAY)) {
+                if (u < na) {
                     double acc = (st == QJS_TAG_INT) ? (double)vars[s_idx].u.int32 : vars[s_idx].u.float64;
-                    for (; u < n; u++)
-                        acc += (double)data[u];
+                    void *da = OBJ_ARRAY_PTR(pa), *db = OBJ_ARRAY_PTR(pb);
+                    while (u < na) {
+                        if (UNLIKELY(*int_handler_ptr != NULL)) {
+                            vars[s_idx].u.float64 = acc;
+                            vars[s_idx].tag = QJS_TAG_FLOAT64;
+                            vars[i_idx].u.int32 = (int32_t)u;
+                            NEXT();
+                        }
+                        uint32_t end = u + QJS_UNBOXED_CHUNK;
+                        if (end > na || end < u) end = na;
+                        if (ca == QJS_CLASS_FLOAT64_ARRAY) {
+                            const double *xa = (const double *)da, *xb = (const double *)db;
+                            for (; u < end; u++) acc += xa[u] * xb[u];
+                        } else if (ca == QJS_CLASS_FLOAT32_ARRAY) {
+                            const float *xa = (const float *)da, *xb = (const float *)db;
+                            for (; u < end; u++) acc += (double)xa[u] * (double)xb[u];
+                        } else {
+                            const int32_t *xa = (const int32_t *)da, *xb = (const int32_t *)db;
+                            for (; u < end; u++) acc += (double)xa[u] * (double)xb[u];
+                        }
+                    }
                     vars[s_idx].u.float64 = acc;
                     vars[s_idx].tag = QJS_TAG_FLOAT64;
                     vars[i_idx].u.int32 = (int32_t)u;
@@ -3292,7 +3394,7 @@ int64_t STENCIL_CC stencil_loop_ta_f64_sum(STENCIL_ARGS) {
 
 /* Unboxed Float64 affine loop: for (i; i < lim; i++) s = s * c1 + c2; */
 int64_t STENCIL_CC stencil_loop_f64_fma(STENCIL_ARGS) {
-    void **int_handler_ptr = (void **)IMM64_0();
+    void *volatile *int_handler_ptr = (void *volatile *)IMM64_0();
     if (UNLIKELY(*int_handler_ptr != NULL))
         NEXT();
     uint32_t packed0 = (uint32_t)imm32_0();
@@ -3327,8 +3429,18 @@ int64_t STENCIL_CC stencil_loop_f64_fma(STENCIL_ARGS) {
             double acc = (st == QJS_TAG_INT) ? (double)vars[s_idx].u.int32 : vars[s_idx].u.float64;
             double m = (c1.tag == QJS_TAG_INT) ? (double)c1.u.int32 : c1.u.float64;
             double a = (c2.tag == QJS_TAG_INT) ? (double)c2.u.int32 : c2.u.float64;
-            for (; iv < lim; iv++) {
-                acc = acc * m + a;
+            while (iv < lim) {
+                if (UNLIKELY(*int_handler_ptr != NULL)) {
+                    vars[s_idx].u.float64 = acc;
+                    vars[s_idx].tag = QJS_TAG_FLOAT64;
+                    vars[i_idx].u.int32 = iv;
+                    NEXT();
+                }
+                int32_t rem = lim - iv;
+                int32_t step = (rem > (int32_t)QJS_UNBOXED_CHUNK) ? (int32_t)QJS_UNBOXED_CHUNK : rem;
+                int32_t end = iv + step;
+                for (; iv < end; iv++)
+                    acc = acc * m + a;
             }
             vars[s_idx].u.float64 = acc;
             vars[s_idx].tag = QJS_TAG_FLOAT64;
@@ -3341,7 +3453,7 @@ int64_t STENCIL_CC stencil_loop_f64_fma(STENCIL_ARGS) {
 
 /* Unboxed induction sum loop: for (i; i < lim; i++) s += i; */
 int64_t STENCIL_CC stencil_loop_add_i(STENCIL_ARGS) {
-    void **int_handler_ptr = (void **)IMM64_0();
+    void *volatile *int_handler_ptr = (void *volatile *)IMM64_0();
     if (UNLIKELY(*int_handler_ptr != NULL))
         NEXT();
     uint32_t packed0 = (uint32_t)imm32_0();
@@ -3368,25 +3480,56 @@ int64_t STENCIL_CC stencil_loop_add_i(STENCIL_ARGS) {
             if (st == QJS_TAG_INT) {
                 int32_t s32 = vars[s_idx].u.int32;
                 while (iv < lim) {
-                    int32_t nxt;
-                    if (UNLIKELY(__builtin_add_overflow(s32, iv, &nxt))) {
-                        double sd = (double)s32;
-                        for (; iv < lim; iv++)
-                            sd += (double)iv;
-                        vars[s_idx].u.float64 = sd;
-                        vars[s_idx].tag = QJS_TAG_FLOAT64;
+                    if (UNLIKELY(*int_handler_ptr != NULL)) {
+                        vars[s_idx].u.int32 = s32;
                         vars[i_idx].u.int32 = iv;
-                        TARGET();
+                        NEXT();
                     }
-                    s32 = nxt;
-                    iv++;
+                    int32_t rem = lim - iv;
+                    int32_t step = (rem > (int32_t)QJS_UNBOXED_CHUNK) ? (int32_t)QJS_UNBOXED_CHUNK : rem;
+                    int32_t end = iv + step;
+                    while (iv < end) {
+                        int32_t nxt;
+                        if (UNLIKELY(__builtin_add_overflow(s32, iv, &nxt))) {
+                            double sd = (double)s32;
+                            while (iv < lim) {
+                                if (UNLIKELY(*int_handler_ptr != NULL)) {
+                                    vars[s_idx].u.float64 = sd;
+                                    vars[s_idx].tag = QJS_TAG_FLOAT64;
+                                    vars[i_idx].u.int32 = iv;
+                                    NEXT();
+                                }
+                                int32_t r2 = lim - iv;
+                                int32_t st2 = (r2 > (int32_t)QJS_UNBOXED_CHUNK) ? (int32_t)QJS_UNBOXED_CHUNK : r2;
+                                int32_t e2 = iv + st2;
+                                for (; iv < e2; iv++)
+                                    sd += (double)iv;
+                            }
+                            vars[s_idx].u.float64 = sd;
+                            vars[s_idx].tag = QJS_TAG_FLOAT64;
+                            vars[i_idx].u.int32 = iv;
+                            TARGET();
+                        }
+                        s32 = nxt;
+                        iv++;
+                    }
                 }
                 vars[s_idx].u.int32 = s32;
                 vars[i_idx].u.int32 = iv;
             } else {
                 double sd = vars[s_idx].u.float64;
-                for (; iv < lim; iv++)
-                    sd += (double)iv;
+                while (iv < lim) {
+                    if (UNLIKELY(*int_handler_ptr != NULL)) {
+                        vars[s_idx].u.float64 = sd;
+                        vars[i_idx].u.int32 = iv;
+                        NEXT();
+                    }
+                    int32_t rem = lim - iv;
+                    int32_t step = (rem > (int32_t)QJS_UNBOXED_CHUNK) ? (int32_t)QJS_UNBOXED_CHUNK : rem;
+                    int32_t end = iv + step;
+                    for (; iv < end; iv++)
+                        sd += (double)iv;
+                }
                 vars[s_idx].u.float64 = sd;
                 vars[i_idx].u.int32 = iv;
             }

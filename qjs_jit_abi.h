@@ -26,7 +26,9 @@ typedef struct QjsJitVal {
 #define QJS_TAG_FLOAT64     8
 
 #define QJS_CLASS_ARRAY         2
+#define QJS_CLASS_UINT8_ARRAY   24
 #define QJS_CLASS_INT32_ARRAY   27
+#define QJS_CLASS_FLOAT32_ARRAY 32
 #define QJS_CLASS_FLOAT64_ARRAY 33
 
 /* Verified via _Static_assert in quickjs.c */

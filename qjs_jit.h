@@ -41,7 +41,9 @@ _Static_assert(offsetof(JSObject, u.array.u.ptr) == QJS_OFF_OBJ_ARRAY_PTR, "JSOb
 _Static_assert(offsetof(JSObject, u.array.count) == QJS_OFF_OBJ_ARRAY_COUNT, "JSObject.u.array.count offset mismatch");
 _Static_assert(offsetof(JSShape, shape_id) == QJS_OFF_SHAPE_ID, "JSShape.shape_id offset mismatch");
 _Static_assert(JS_CLASS_ARRAY == QJS_CLASS_ARRAY, "JS_CLASS_ARRAY mismatch");
+_Static_assert(JS_CLASS_UINT8_ARRAY == QJS_CLASS_UINT8_ARRAY, "JS_CLASS_UINT8_ARRAY mismatch");
 _Static_assert(JS_CLASS_INT32_ARRAY == QJS_CLASS_INT32_ARRAY, "JS_CLASS_INT32_ARRAY mismatch");
+_Static_assert(JS_CLASS_FLOAT32_ARRAY == QJS_CLASS_FLOAT32_ARRAY, "JS_CLASS_FLOAT32_ARRAY mismatch");
 _Static_assert(JS_CLASS_FLOAT64_ARRAY == QJS_CLASS_FLOAT64_ARRAY, "JS_CLASS_FLOAT64_ARRAY mismatch");
 
 #define QJS_JIT_SLAB_SIZE       (256u * 1024u)
@@ -1753,8 +1755,54 @@ static bool qjs_jit_try_match_unboxed_loop(JSRuntime *rt, JSFunctionBytecode *b,
             return false;
         STEP_CHECK(1);
 
-        if (buf[p] != OP_add)
-            return false;
+        /* Check 2-array dot product: get_loc/arg(b), get_loc(i), get_array_el, mul, add, store_loc(s), inc_loc(i), goto_back(pos) */
+        if (buf[p] != OP_add) {
+            int32_t b_idx = 0, i3 = 0;
+            uint32_t b_is_arg = 0;
+            if (qjs_jit_decode_get_loc_any(buf, p, &b_idx, &sz)) {
+                b_is_arg = 0;
+                if (b_idx == i_idx || b_idx == s_idx)
+                    return false;
+            } else if (qjs_jit_decode_get_arg(buf, p, &b_idx, &sz)) {
+                b_is_arg = 1;
+            } else {
+                return false;
+            }
+            STEP_CHECK(sz);
+            if (!qjs_jit_decode_get_loc_any(buf, p, &i3, &sz) || i3 != i_idx)
+                return false;
+            STEP_CHECK(sz);
+            if (buf[p] != OP_get_array_el)
+                return false;
+            STEP_CHECK(1);
+            if (buf[p] != OP_mul)
+                return false;
+            STEP_CHECK(1);
+            if (buf[p] != OP_add)
+                return false;
+            STEP_CHECK(1);
+            if (!qjs_jit_decode_store_loc_any(buf, p, len, is_target, &s2, &sz) || s2 != s_idx)
+                return false;
+            STEP_CHECK(sz);
+            if (!qjs_jit_decode_inc_loc_any(buf, p, len, is_target, i_idx, &sz))
+                return false;
+            STEP_CHECK(sz);
+            int32_t back_t = -1;
+            if (!qjs_jit_decode_goto_back(buf, p, &back_t, &sz) || back_t != (int32_t)pos)
+                return false;
+            if ((int32_t)(p + sz) != exit_pc)
+                return false;
+            memset(out, 0, sizeof(*out));
+            out->pc_off = pos;
+            out->next_pc_off = pos;
+            out->target_pc = exit_pc;
+            out->desc = &desc_stencil_loop_ta_dot;
+            out->imm32_0 = (int32_t)(((uint32_t)i_idx & 0xffffu) | (((uint32_t)s_idx & 0xffffu) << 16));
+            out->imm32_1 = (int32_t)(((uint32_t)arr_idx & 0xffffu) | (arr_is_arg << 16));
+            out->imm64_0 = (uint64_t)(uintptr_t)&rt->interrupt_handler;
+            out->imm64_1 = ((uint64_t)((uint32_t)b_idx & 0xffffu)) | ((uint64_t)b_is_arg << 16);
+            return true;
+        }
         STEP_CHECK(1);
 
         bool is_i32_or0 = false;
