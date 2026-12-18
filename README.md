@@ -1,45 +1,45 @@
 # quickjs-cpjit
 
-A lightweight fork of [QuickJS-NG](https://github.com/quickjs-ng/quickjs) with **64-bit Offset-Shifted NaN-Boxing (`8-byte JSValue`)**, a **Copy-and-Patch JIT** (`x86_64` & `ARM64`, Peephole Super-Stencils, Top-of-Stack & Hot-Local (`rloc0`/`rloc1`) Register Caching, 1-Pass Type-Specialized Stencils, Compile-Time Monomorphic IC Specialization, Direct `preserve_none` Calls, Unboxed Hot-Loop Stencils with Watchdog Polling, and Automatic Slab Reclamation), and **JSShape 4-way Polymorphic Inline Caching (IC)**.
+A lightweight fork of [QuickJS-NG](https://github.com/quickjs-ng/quickjs) with **64-bit Offset-Shifted NaN-Boxing (`8-byte JSValue`)**, a **Copy-and-Patch JIT** (`x86_64` & `ARM64`, Peephole Super-Stencils, Top-of-Stack & Hot-Local (`rloc0`/`rloc1`) Register Caching, 1-Pass Type-Specialized Stencils, Compile-Time Monomorphic IC Specialization, Direct `preserve_none` Calls (0–2 locals), Fast Constructor & `define_field` Paths, Unboxed Hot-Loop Stencils with Watchdog Polling, and Automatic Slab Reclamation), and **JSShape 4-way Polymorphic Inline Caching (IC)**.
 
-## Benchmark Results (GitHub Actions `ubuntu-latest`, commit `5100230`)
+## Benchmark Results (GitHub Actions `ubuntu-latest`, commit `3322b80`)
 
 All numbers below come directly from the [benchmark workflow](.github/workflows/benchmark.yml) (`scripts/bench_report.py`) comparing `QJS_CPJIT=0`, `QJS_CPJIT=ic`, and `QJS_CPJIT=1` on the same Release binary:
 
-- **Binary (`qjs`)**: `1,726,136` bytes (`1,685.7 KiB` / `1.65 MiB`)
-- **Cold start (15-run avg)**: `QJS_CPJIT=0` `0.92 ms` vs `QJS_CPJIT=1` `0.91 ms`
+- **Binary (`qjs`)**: `1,730,232` bytes (`1,689.7 KiB` / `1.65 MiB`)
+- **Cold start (15-run avg)**: `QJS_CPJIT=0` `1.13 ms` vs `QJS_CPJIT=1` `1.10 ms`
 
 ### 1. V8-v7 Benchmark (higher is better)
 
 | Subtest | Interpreter (`0`) | IC Only (`ic`) | Copy-and-Patch + IC (`1`) | IC vs Base | CPJIT+IC vs Base |
 |---|---:|---:|---:|---:|---:|
-| Richards | 777 | 943 | 1425 | +21.4% | +83.4% |
-| DeltaBlue | 837 | 1038 | 1653 | +24.0% | +97.5% |
-| Crypto | 847 | 862 | 1946 | +1.8% | +129.8% |
-| RayTrace | 1758 | 1798 | 1942 | +2.3% | +10.5% |
-| EarleyBoyer | 2339 | 2418 | 2655 | +3.4% | +13.5% |
-| RegExp | 455 | 463 | 454 | +1.8% | -0.2% |
-| Splay | 3676 | 3790 | 4217 | +3.1% | +14.7% |
-| NavierStokes | 1619 | 1691 | 4141 | +4.4% | +155.8% |
-| **Score** | 1254 | 1348 | **1923** | +7.5% | **+53.3%** |
+| Richards | 573 | 715 | 990 | +24.8% | +72.8% |
+| DeltaBlue | 603 | 729 | 1254 | +20.9% | +108.0% |
+| Crypto | 739 | 730 | 1558 | -1.2% | +110.8% |
+| RayTrace | 1211 | 1250 | 1342 | +3.2% | +10.8% |
+| EarleyBoyer | 1752 | 1801 | 2064 | +2.8% | +17.8% |
+| RegExp | 349 | 348 | 353 | -0.3% | +1.1% |
+| Splay | 2971 | 2926 | 3647 | -1.5% | +22.8% |
+| NavierStokes | 1435 | 1422 | 3269 | -0.9% | +127.8% |
+| **Score** | 973 | 1027 | **1476** | +5.5% | **+51.7%** |
 
-> V8-v7 JIT metrics: `compiled=336`, `code_bytes=4,818,006`, `compile_ms=10.173`, `entries=163,019,108`, `osr=1,799,175`, `bailouts=8,403,678`, `interp_hit_rate=50.06%`.
+> V8-v7 JIT metrics: `compiled=336`, `code_bytes=5,263,426`, `compile_ms=12.447`, `entries=126,927,775`, `osr=1,367,155`, `bailouts=6,082,731`, `interp_hit_rate=50.09%`.
 
 ### 2. Targeted Microbenchmarks (lower ms is better)
 
 | Benchmark | Interpreter (`0`) | IC Only (`ic`) | Copy-and-Patch + IC (`1`) | Speedup (`1` vs `0`) |
 |---|---:|---:|---:|---:|
-| typedarray-sum | 2648.0 ms | 2731.0 ms | **3.0 ms** | **882.67×** |
-| int-arith | 1296.0 ms | 1230.0 ms | **41.0 ms** | **31.61×** |
-| float64-dense | 596.0 ms | 601.0 ms | **33.0 ms** | **18.06×** |
-| prop-monomorphic | 450.0 ms | 384.0 ms | **119.0 ms** | **3.78×** |
-| oop-polymorphic | 313.0 ms | 265.0 ms | **108.0 ms** | **2.90×** |
+| typedarray-sum | 3534.0 ms | 3792.0 ms | **4.0 ms** | **883.50×** |
+| int-arith | 1587.0 ms | 2015.0 ms | **47.0 ms** | **33.77×** |
+| float64-dense | 807.0 ms | 886.0 ms | **38.0 ms** | **21.24×** |
+| prop-monomorphic | 581.0 ms | 483.0 ms | **145.0 ms** | **4.01×** |
+| oop-polymorphic | 406.0 ms | 341.0 ms | **105.0 ms** | **3.87×** |
 
-> Microbench JIT metrics: `compiled=9`, `code_bytes=34,122`, `compile_ms=0.199`, `entries=2,999,974`, `osr=6`, `bailouts=0`, `interp_hit_rate=86.74%`, `jit_ic_misses=1`.
+> Microbench JIT metrics: `compiled=9`, `code_bytes=34,575`, `compile_ms=0.206`, `entries=22` (3M polymorphic OOP calls executed directly in `preserve_none`), `osr=6`, `bailouts=0`, `interp_hit_rate=86.74%`, `jit_ic_misses=1`.
 
-### 3. Native Apple Silicon (`macOS ARM64`, commit `5100230`)
+### 3. Native Apple Silicon (`macOS ARM64`, commit `3322b80`)
 
-- **V8-v7 Score**: `2109` (`QJS_CPJIT=0`) → **`3396` (+61.0%)** (`Richards` 2998, `DeltaBlue` 2645, `Crypto` 3132, `RayTrace` 3875, `EarleyBoyer` 5352, `Splay` 7896, `NavierStokes` 5153)
+- **V8-v7 Score**: `2109` (`QJS_CPJIT=0`) → **`3407` (+61.5%)** (`Richards` 3018, `DeltaBlue` 2678, `Crypto` 3128, `RayTrace` 3994, `EarleyBoyer` 5186, `Splay` 8255, `NavierStokes` 5253)
 
 ### Summary
 
