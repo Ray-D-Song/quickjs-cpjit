@@ -345,8 +345,8 @@ static void x64_emit_save_cap(LreJitBuf *b, uint32_t cap_idx, bool set_null) {
     /* cmp r15, rbx; jae overflow */
     e8(b, 0x49); e8(b, 0x39); e8(b, 0xdf);
     x64_jcc_rel32(b, 0x83, LRE_FIXUP_OVERFLOW);
-    /* mov rax, (cap_idx<<1)|1; mov [r15], rax */
-    e8(b, 0x48); e8(b, 0xc7); e8(b, 0xc0); e32(b, (cap_idx << 1) | 1u);
+    /* mov rax, ~(uint64_t)cap_idx (negative int64); mov [r15], rax */
+    e8(b, 0x48); e8(b, 0xc7); e8(b, 0xc0); e32(b, (uint32_t)(-(int32_t)(cap_idx + 1u)));
     e8(b, 0x49); e8(b, 0x89); e8(b, 0x07); /* mov [r15], rax */
     /* mov rax, [r14 + cap_idx*8]; mov [r15+8], rax */
     e8(b, 0x49); e8(b, 0x8b); e8(b, 0x86); e32(b, cap_idx * 8u);
@@ -619,15 +619,15 @@ static bool lre_jit_compile_arch(LreJitBuf *b, const uint8_t *bc, uint32_t bc_le
     e8(b, 0x49); e8(b, 0x83); e8(b, 0xef); e8(b, 16);
     e8(b, 0x49); e8(b, 0x8b); e8(b, 0x07);
     e8(b, 0x49); e8(b, 0x8b); e8(b, 0x57); e8(b, 8);
-    /* test al, 1; jnz undo_cap */
-    e8(b, 0xa8); e8(b, 0x01);
-    e8(b, 0x75); uint32_t j_undo = b->len; e8(b, 0);
+    /* test rax, rax; js undo_cap (bit 63 == 1 => capture undo; user-space code addr has bit 63 == 0) */
+    e8(b, 0x48); e8(b, 0x85); e8(b, 0xc0);
+    e8(b, 0x78); uint32_t j_undo = b->len; e8(b, 0);
     /* mov rdi, rdx; jmp rax */
     e8(b, 0x48); e8(b, 0x89); e8(b, 0xd7);
     e8(b, 0xff); e8(b, 0xe0);
-    /* undo_cap: shr rax, 1; mov [r14 + rax*8], rdx; jmp fail */
+    /* undo_cap: not rax; mov [r14 + rax*8], rdx; jmp fail */
     b->code[j_undo] = (uint8_t)(b->len - (j_undo + 1));
-    e8(b, 0x48); e8(b, 0xd1); e8(b, 0xe8);
+    e8(b, 0x48); e8(b, 0xf7); e8(b, 0xd0);
     e8(b, 0x49); e8(b, 0x89); e8(b, 0x14); e8(b, 0xc6);
     x64_jmp_rel32(b, LRE_FIXUP_FAIL);
     /* ret_zero: xor eax, eax; epilogue */
