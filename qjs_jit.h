@@ -73,7 +73,8 @@ typedef struct QjsJitSlab {
 } QjsJitSlab;
 
 typedef int64_t (*QjsJitTrampolineFn)(void *entry, JSContext *ctx, JSStackFrame *sf,
-                                      JSValue *sp, JSValue *vars, JSValue *args, JSValue *cpool);
+                                      JSValue *sp, JSValue *vars, JSValue *args, JSValue *cpool,
+                                      JSValue rloc0, JSValue rloc1);
 
 static uint64_t qjs_jit_now_ns(void)
 {
@@ -2245,12 +2246,14 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     int len = b->byte_code_len;
     const uint8_t *buf = b->byte_code_buf;
 
-    /* Count instructions & build branch-target bitmap so peephole fusion never crosses a target */
+    /* Count instructions, build branch-target bitmap, and check rloc0/rloc1 eligibility */
     uint8_t *is_target = js_mallocz_rt(rt, (size_t)len);
     if (!is_target) {
         b->jit_failed = 1;
         return;
     }
+    bool use_rloc0 = (b->var_count >= 1);
+    bool use_rloc1 = (b->var_count >= 2);
     int n_insns = 0, pos = 0;
     while (pos < len) {
         uint8_t op = buf[pos];
@@ -2271,7 +2274,26 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
             tpc = (pos + 1) + (int32_t)get_u32(buf + pos + 1); break;
         case OP_with_get_var: case OP_with_put_var: case OP_with_delete_var:
         case OP_with_make_ref: case OP_with_get_ref: case OP_with_get_ref_undef:
-            tpc = (pos + 5) + (int32_t)get_u32(buf + pos + 5); break;
+            tpc = (pos + 5) + (int32_t)get_u32(buf + pos + 5);
+            use_rloc0 = false; use_rloc1 = false;
+            break;
+        case OP_eval: case OP_apply_eval: case OP_make_loc_ref:
+        case OP_fclosure: case OP_fclosure8:
+            use_rloc0 = false; use_rloc1 = false;
+            break;
+        case OP_set_loc_uninitialized: case OP_get_loc_check:
+        case OP_put_loc_check: case OP_put_loc_check_init: {
+            uint16_t li = get_u16(buf + pos + 1);
+            if (li == 0) use_rloc0 = false;
+            if (li == 1) use_rloc1 = false;
+            break;
+        }
+        case OP_add_loc: {
+            uint8_t li = buf[pos + 1];
+            if (li == 0) use_rloc0 = false;
+            if (li == 1) use_rloc1 = false;
+            break;
+        }
         default:
             break;
         }
@@ -2279,6 +2301,17 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
             is_target[tpc] = 1;
         n_insns++;
         pos += sz;
+    }
+    /* If any unboxed hot loop matches, skip rloc0/rloc1 (unboxed loop already keeps vars in native regs) */
+    if (use_rloc0 || use_rloc1) {
+        QjsInsnPlan dummy_ul;
+        for (int p = 0; p < len; p++) {
+            if (is_target[p] && qjs_jit_try_match_unboxed_loop(rt, b, (uint32_t)p, (uint32_t)len, is_target, &dummy_ul)) {
+                use_rloc0 = false;
+                use_rloc1 = false;
+                break;
+            }
+        }
     }
     if (n_insns == 0) {
         js_free_rt(rt, is_target);
@@ -2298,18 +2331,26 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     }
     memset(pc_to_off, 0xff, sizeof(uint32_t) * (size_t)len);
 
-    /* Pass 1: select stencils (with peephole super-stencil fusion + TOS register caching) */
+    /* Pass 1: select stencils (peephole fusion + TOS caching + rloc0/rloc1 + 1-pass type specialization) */
+    enum { QJS_TY_ANY = 0, QJS_TY_INT = 1, QJS_TY_BOOL = 2 };
     int n_plans = 0;
     int tos = 0;
+    uint8_t tos_type = QJS_TY_ANY;
+    uint8_t loc_type[16];
+    memset(loc_type, 0, sizeof(loc_type));
     pos = 0;
     while (pos < len) {
-        if (is_target[pos] && tos == 1) {
-            QjsInsnPlan *fl = &plans[n_plans++];
-            memset(fl, 0, sizeof(*fl));
-            fl->desc = &desc_stencil_tos_flush;
-            fl->pc_off = 0xffffffffu;
-            fl->target_pc = -1;
-            tos = 0;
+        if (is_target[pos]) {
+            if (tos == 1) {
+                QjsInsnPlan *fl = &plans[n_plans++];
+                memset(fl, 0, sizeof(*fl));
+                fl->desc = &desc_stencil_tos_flush;
+                fl->pc_off = 0xffffffffu;
+                fl->target_pc = -1;
+                tos = 0;
+            }
+            tos_type = QJS_TY_ANY;
+            memset(loc_type, 0, sizeof(loc_type));
         }
 
         bool emitted_unboxed_loop = false;
@@ -2330,6 +2371,7 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
         if (emitted_unboxed_loop)
             tmp.pc_off = 0xffffffffu; /* keep pc_to_off[pos] pointing at the unboxed loop guard */
 
+        uint8_t in_tos_type = (tos == 1) ? tos_type : QJS_TY_ANY;
         if (tos == 1) {
             const QjsStencilDesc *u1 = qjs_jit_tos_s1_to_s1(tmp.desc);
             if (u1) {
@@ -2347,6 +2389,7 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
                     fl->pc_off = 0xffffffffu;
                     fl->target_pc = -1;
                     tos = 0;
+                    in_tos_type = QJS_TY_ANY;
                     /* Now in S0: check if tmp can produce TOS */
                     if (pos + (int)step < len) {
                         const QjsStencilDesc *up = qjs_jit_tos_s0_to_s1(tmp.desc);
@@ -2366,6 +2409,112 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
                 }
             }
         }
+
+        /* Apply Hot-Local Register Caching (rloc0/rloc1) & 1-Pass Type-Specialized Stencils */
+        uint8_t next_tos_type = QJS_TY_ANY;
+        const QjsStencilDesc *d = tmp.desc;
+        if (d == &desc_stencil_get_loc_tos) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            bool is_prim = (li < 16 && loc_type[li] != QJS_TY_ANY);
+            if (li == 0 && use_rloc0)
+                tmp.desc = is_prim ? &desc_stencil_get_rloc0_prim_tos : &desc_stencil_get_rloc0_tos;
+            else if (li == 1 && use_rloc1)
+                tmp.desc = is_prim ? &desc_stencil_get_rloc1_prim_tos : &desc_stencil_get_rloc1_tos;
+            else if (is_prim)
+                tmp.desc = &desc_stencil_get_loc_prim_tos;
+            if (li < 16) next_tos_type = loc_type[li];
+        } else if (d == &desc_stencil_put_loc_s1) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            bool old_prim = (li < 16 && loc_type[li] != QJS_TY_ANY);
+            if (li == 0 && use_rloc0)
+                tmp.desc = old_prim ? &desc_stencil_put_rloc0_prim_tos : &desc_stencil_put_rloc0_tos;
+            else if (li == 1 && use_rloc1)
+                tmp.desc = old_prim ? &desc_stencil_put_rloc1_prim_tos : &desc_stencil_put_rloc1_tos;
+            else if (old_prim)
+                tmp.desc = &desc_stencil_put_loc_prim_tos;
+            if (li < 16) loc_type[li] = in_tos_type;
+        } else if (d == &desc_stencil_put_loc) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            if (li == 0 && use_rloc0) tmp.desc = &desc_stencil_put_rloc0;
+            else if (li == 1 && use_rloc1) tmp.desc = &desc_stencil_put_rloc1;
+            if (li < 16) loc_type[li] = QJS_TY_ANY;
+        } else if (d == &desc_stencil_set_loc_s1) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            bool both_prim = (li < 16 && loc_type[li] != QJS_TY_ANY && in_tos_type != QJS_TY_ANY);
+            if (li == 0 && use_rloc0)
+                tmp.desc = both_prim ? &desc_stencil_set_rloc0_prim_tos : &desc_stencil_set_rloc0_tos;
+            else if (li == 1 && use_rloc1)
+                tmp.desc = both_prim ? &desc_stencil_set_rloc1_prim_tos : &desc_stencil_set_rloc1_tos;
+            else if (both_prim)
+                tmp.desc = &desc_stencil_set_loc_prim_tos;
+            if (li < 16) loc_type[li] = in_tos_type;
+            next_tos_type = in_tos_type;
+        } else if (d == &desc_stencil_set_loc) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            if (li == 0 && use_rloc0) tmp.desc = &desc_stencil_set_rloc0;
+            else if (li == 1 && use_rloc1) tmp.desc = &desc_stencil_set_rloc1;
+            if (li < 16) loc_type[li] = QJS_TY_ANY;
+        } else if (d == &desc_stencil_inc_loc) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            if (li == 0 && use_rloc0) tmp.desc = &desc_stencil_inc_rloc0;
+            else if (li == 1 && use_rloc1) tmp.desc = &desc_stencil_inc_rloc1;
+            if (li < 16) loc_type[li] = QJS_TY_ANY;
+        } else if (d == &desc_stencil_dec_loc) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            if (li == 0 && use_rloc0) tmp.desc = &desc_stencil_dec_rloc0;
+            else if (li == 1 && use_rloc1) tmp.desc = &desc_stencil_dec_rloc1;
+            if (li < 16) loc_type[li] = QJS_TY_ANY;
+        } else if (d == &desc_stencil_get_loc_get_field_mono_tos) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            if ((li == 0 && use_rloc0) || (li == 1 && use_rloc1)) {
+                tmp.desc = (li == 0) ? &desc_stencil_get_rloc0_field_mono_tos
+                                     : &desc_stencil_get_rloc1_field_mono_tos;
+                tmp.imm32_0 = tmp.imm32_1;
+                uint64_t sid = tmp.imm64_0;
+                tmp.imm64_0 = tmp.imm64_1;
+                tmp.imm64_1 = sid;
+            }
+        } else if (d == &desc_stencil_get_loc_push_i32_add_tos) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            if (li == 0 && use_rloc0) tmp.desc = &desc_stencil_get_rloc0_i32_add_tos;
+            else if (li == 1 && use_rloc1) tmp.desc = &desc_stencil_get_rloc1_i32_add_tos;
+        } else if (d == &desc_stencil_if_false_s1 && (in_tos_type == QJS_TY_BOOL || in_tos_type == QJS_TY_INT)) {
+            tmp.desc = &desc_stencil_if_false_i32_tos;
+        } else if (d == &desc_stencil_if_true_s1 && (in_tos_type == QJS_TY_BOOL || in_tos_type == QJS_TY_INT)) {
+            tmp.desc = &desc_stencil_if_true_i32_tos;
+        } else if (in_tos_type == QJS_TY_INT) {
+            if (d == &desc_stencil_add_s1) tmp.desc = &desc_stencil_add_rhs_i32_tos;
+            else if (d == &desc_stencil_sub_s1) tmp.desc = &desc_stencil_sub_rhs_i32_tos;
+            else if (d == &desc_stencil_and_s1) { tmp.desc = &desc_stencil_bit_and_rhs_i32_tos; next_tos_type = QJS_TY_INT; }
+            else if (d == &desc_stencil_or_s1)  { tmp.desc = &desc_stencil_bit_or_rhs_i32_tos;  next_tos_type = QJS_TY_INT; }
+            else if (d == &desc_stencil_xor_s1) { tmp.desc = &desc_stencil_bit_xor_rhs_i32_tos; next_tos_type = QJS_TY_INT; }
+            else if (d == &desc_stencil_shl_s1) { tmp.desc = &desc_stencil_shl_rhs_i32_tos;     next_tos_type = QJS_TY_INT; }
+            else if (d == &desc_stencil_sar_s1) { tmp.desc = &desc_stencil_sar_rhs_i32_tos;     next_tos_type = QJS_TY_INT; }
+        }
+
+        /* Track output TOS type for subsequent stencils in this basic block */
+        if (tos == 1 && next_tos_type == QJS_TY_ANY) {
+            if (d == &desc_stencil_push_i32_tos || d == &desc_stencil_push_i32_s1 ||
+                d == &desc_stencil_and_s1 || d == &desc_stencil_or_s1 ||
+                d == &desc_stencil_xor_s1 || d == &desc_stencil_shl_s1 ||
+                d == &desc_stencil_sar_s1 || d == &desc_stencil_not_s1 ||
+                d == &desc_stencil_push_i32_and_s1 || d == &desc_stencil_push_i32_or_s1) {
+                next_tos_type = QJS_TY_INT;
+            } else if (d == &desc_stencil_push_special_tos && tmp.imm32_1 == JS_TAG_BOOL) {
+                next_tos_type = QJS_TY_BOOL;
+            } else if (d == &desc_stencil_lnot_s1) {
+                next_tos_type = QJS_TY_BOOL;
+            }
+        }
+        /* Conservative invalidation for any other local-writing opcode */
+        if (d == &desc_stencil_put_loc_check || d == &desc_stencil_put_loc_check_s1 ||
+            d == &desc_stencil_set_loc_uninit || d == &desc_stencil_add_loc || d == &desc_stencil_add_loc_s1) {
+            uint32_t li = (uint32_t)tmp.imm32_0;
+            if (li < 16) loc_type[li] = QJS_TY_ANY;
+        } else if (d == &desc_stencil_bailout) {
+            memset(loc_type, 0, sizeof(loc_type));
+        }
+        tos_type = (tos == 1) ? next_tos_type : QJS_TY_ANY;
 
         plans[n_plans++] = tmp;
         pos += (int)step;
@@ -2548,7 +2697,9 @@ static inline int64_t qjs_jit_enter(JSRuntime *rt, void *entry, JSContext *ctx,
                                     JSValue *var_buf, JSValue *arg_buf, JSValue *cpool)
 {
     QjsJitTrampolineFn tramp = (QjsJitTrampolineFn)rt->jit_trampoline;
-    return tramp(entry, ctx, sf, sp, var_buf, arg_buf, cpool);
+    JSValue rloc0 = (sp > var_buf) ? var_buf[0] : 0;
+    JSValue rloc1 = (sp > var_buf + 1) ? var_buf[1] : 0;
+    return tramp(entry, ctx, sf, sp, var_buf, arg_buf, cpool, rloc0, rloc1);
 }
 
 #endif /* (__linux__ || __APPLE__) && (__x86_64__ || __aarch64__) */

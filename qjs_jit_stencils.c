@@ -12,7 +12,7 @@
 
 #define STENCIL_ARGS \
     void *ctx, void *sf, QjsJitVal *sp, QjsJitVal *vars, QjsJitVal *args, QjsJitVal *cpool, \
-    QjsJitVal tos
+    QjsJitVal tos, QjsJitVal rloc0, QjsJitVal rloc1
 
 extern int64_t STENCIL_CC _QJS_NEXT(STENCIL_ARGS);
 extern int64_t STENCIL_CC _QJS_TARGET(STENCIL_ARGS);
@@ -79,12 +79,12 @@ static inline uintptr_t sym64(void *sym) {
 #define HELPER_1(T) ((T)sym64(_QJS_HELPER_1))
 #endif
 
-#define NEXT()      MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, tos)
-#define TARGET()    MUSTTAIL return _QJS_TARGET(ctx, sf, sp, vars, args, cpool, tos)
-#define NEXT_TOS(v) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, (v))
-#define NEXT_TOS_I32(x) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, qjs_mk_i32(x))
-#define NEXT_TOS_F64(x) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, qjs_mk_f64(x))
-#define NEXT_TOS_RAW(u, t) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, ((t) == QJS_TAG_FLOAT64 ? ((uint64_t)(u) + QJS_FLOAT64_ADDEND_64) : qjs_mk_val((int)(t), (uint32_t)(u))))
+#define NEXT()      MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, tos, rloc0, rloc1)
+#define TARGET()    MUSTTAIL return _QJS_TARGET(ctx, sf, sp, vars, args, cpool, tos, rloc0, rloc1)
+#define NEXT_TOS(v) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, (v), rloc0, rloc1)
+#define NEXT_TOS_I32(x) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, qjs_mk_i32(x), rloc0, rloc1)
+#define NEXT_TOS_F64(x) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, qjs_mk_f64(x), rloc0, rloc1)
+#define NEXT_TOS_RAW(u, t) MUSTTAIL return _QJS_NEXT(ctx, sf, sp, vars, args, cpool, ((t) == QJS_TAG_FLOAT64 ? ((uint64_t)(u) + QJS_FLOAT64_ADDEND_64) : qjs_mk_val((int)(t), (uint32_t)(u))), rloc0, rloc1)
 #define TOS_VAL()   (tos)
 #define FLUSH_TOS() do { *sp++ = tos; } while (0)
 
@@ -146,9 +146,10 @@ ALWAYS_INLINE void free_val_inline(void *ctx, QjsJitVal v, FreeValFn slow_free) 
 
 int64_t qjs_jit_trampoline(void *entry, void *ctx, void *sf,
                            QjsJitVal *sp, QjsJitVal *vars,
-                           QjsJitVal *args, QjsJitVal *cpool) {
+                           QjsJitVal *args, QjsJitVal *cpool,
+                           QjsJitVal rloc0, QjsJitVal rloc1) {
     typedef int64_t (STENCIL_CC *EntryFn)(STENCIL_ARGS);
-    return ((EntryFn)entry)(ctx, sf, sp, vars, args, cpool, 0);
+    return ((EntryFn)entry)(ctx, sf, sp, vars, args, cpool, 0, rloc0, rloc1);
 }
 
 /* ==================== Bailout & Return ==================== */
@@ -1381,7 +1382,7 @@ int64_t STENCIL_CC stencil_call(STENCIL_ARGS) {
                 __asm__("" : "+r"(zero));
                 SF_JIT_THIS(mini_sf) = QJS_VAL_UNDEFINED;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0);
+                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
                 FreeValFn f = HELPER_1(FreeValFn);
                 free_val_inline(ctx, func_obj, f);
                 for (uint32_t i = 0; i < argc; i++)
@@ -1426,7 +1427,7 @@ int64_t STENCIL_CC stencil_call_method(STENCIL_ARGS) {
                 SF_CUR_FUNC(mini_sf) = func_obj;
                 SF_JIT_THIS(mini_sf) = this_obj;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0);
+                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
                 FreeValFn f = HELPER_1(FreeValFn);
                 free_val_inline(ctx, this_obj, f);
                 free_val_inline(ctx, func_obj, f);
@@ -3454,7 +3455,7 @@ int64_t STENCIL_CC stencil_call_tos(STENCIL_ARGS) {
                 __asm__("" : "+r"(zero));
                 SF_JIT_THIS(mini_sf) = QJS_VAL_UNDEFINED;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0);
+                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
                 FreeValFn f = HELPER_1(FreeValFn);
                 free_val_inline(ctx, func_obj, f);
                 for (uint32_t i = 0; i < argc; i++)
@@ -3498,7 +3499,7 @@ int64_t STENCIL_CC stencil_call_method_tos(STENCIL_ARGS) {
                 SF_CUR_FUNC(mini_sf) = func_obj;
                 SF_JIT_THIS(mini_sf) = this_obj;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0);
+                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
                 FreeValFn f = HELPER_1(FreeValFn);
                 free_val_inline(ctx, this_obj, f);
                 free_val_inline(ctx, func_obj, f);
@@ -4045,3 +4046,333 @@ int64_t STENCIL_CC stencil_loop_add_i(STENCIL_ARGS) {
     }
     NEXT();
 }
+
+
+/* ==================== Milestone 2: Hot-Local Register Caching (rloc0/rloc1) & Type-Specialized Stencils ==================== */
+
+#define DEF_RLOC_STENCILS(N, REG) \
+int64_t STENCIL_CC stencil_get_rloc##N##_tos(STENCIL_ARGS) { \
+    dup_val_inline(REG); \
+    NEXT_TOS(REG); \
+} \
+int64_t STENCIL_CC stencil_get_rloc##N##_prim_tos(STENCIL_ARGS) { \
+    NEXT_TOS(REG); \
+} \
+int64_t STENCIL_CC stencil_put_rloc##N##_tos(STENCIL_ARGS) { \
+    QjsJitVal old = REG; \
+    vars[N] = tos; \
+    REG = tos; \
+    free_val_inline(ctx, old, HELPER_0(FreeValFn)); \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_put_rloc##N##_prim_tos(STENCIL_ARGS) { \
+    vars[N] = tos; \
+    REG = tos; \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_set_rloc##N##_tos(STENCIL_ARGS) { \
+    QjsJitVal old = REG; \
+    dup_val_inline(tos); \
+    vars[N] = tos; \
+    REG = tos; \
+    free_val_inline(ctx, old, HELPER_0(FreeValFn)); \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_set_rloc##N##_prim_tos(STENCIL_ARGS) { \
+    vars[N] = tos; \
+    REG = tos; \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_put_rloc##N(STENCIL_ARGS) { \
+    QjsJitVal v = sp[-1]; \
+    sp--; \
+    QjsJitVal old = REG; \
+    vars[N] = v; \
+    REG = v; \
+    free_val_inline(ctx, old, HELPER_0(FreeValFn)); \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_set_rloc##N(STENCIL_ARGS) { \
+    QjsJitVal v = sp[-1]; \
+    QjsJitVal old = REG; \
+    dup_val_inline(v); \
+    vars[N] = v; \
+    REG = v; \
+    free_val_inline(ctx, old, HELPER_0(FreeValFn)); \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_inc_rloc##N(STENCIL_ARGS) { \
+    if (LIKELY(qjs_val_is_i32(REG))) { \
+        int32_t res; \
+        if (LIKELY(!__builtin_add_overflow(qjs_val_i32(REG), 1, &res))) { \
+            REG = qjs_mk_i32(res); \
+            vars[N] = REG; \
+            NEXT(); \
+        } \
+        uint64_t ov = 0x41e0000000000000ULL + QJS_FLOAT64_ADDEND_64; \
+        REG = ov; \
+        vars[N] = ov; \
+        NEXT(); \
+    } \
+    if (LIKELY(qjs_val_is_f64(REG))) { \
+        uint64_t one_u = 0x3ff0000000000000ULL; \
+        __asm__("" : "+r"(one_u)); \
+        union { uint64_t u; double d; } _one = { .u = one_u }; \
+        REG = qjs_mk_f64(qjs_val_f64(REG) + _one.d); \
+        vars[N] = REG; \
+        NEXT(); \
+    } \
+    if (UNLIKELY(HELPER_0(LocSlowFn)(ctx, sf, vars, N, uimm16_1()) < 0)) { \
+        SF_CUR_SP(sf) = sp; \
+        return -1; \
+    } \
+    REG = vars[N]; \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_dec_rloc##N(STENCIL_ARGS) { \
+    if (LIKELY(qjs_val_is_i32(REG))) { \
+        int32_t res; \
+        if (LIKELY(!__builtin_sub_overflow(qjs_val_i32(REG), 1, &res))) { \
+            REG = qjs_mk_i32(res); \
+            vars[N] = REG; \
+            NEXT(); \
+        } \
+        uint64_t ov = 0xc1e0000000200000ULL + QJS_FLOAT64_ADDEND_64; \
+        REG = ov; \
+        vars[N] = ov; \
+        NEXT(); \
+    } \
+    if (LIKELY(qjs_val_is_f64(REG))) { \
+        uint64_t one_u = 0x3ff0000000000000ULL; \
+        __asm__("" : "+r"(one_u)); \
+        union { uint64_t u; double d; } _one = { .u = one_u }; \
+        REG = qjs_mk_f64(qjs_val_f64(REG) - _one.d); \
+        vars[N] = REG; \
+        NEXT(); \
+    } \
+    if (UNLIKELY(HELPER_0(LocSlowFn)(ctx, sf, vars, N, uimm16_1()) < 0)) { \
+        SF_CUR_SP(sf) = sp; \
+        return -1; \
+    } \
+    REG = vars[N]; \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_add_rloc##N##_tos(STENCIL_ARGS) { \
+    int64_t t1 = qjs_val_tag(REG), t2 = qjs_val_tag(tos); \
+    if (LIKELY((t1 | t2) == 0)) { \
+        int32_t res; \
+        if (LIKELY(!__builtin_add_overflow(qjs_val_i32(REG), qjs_val_i32(tos), &res))) { \
+            REG = qjs_mk_i32(res); \
+            vars[N] = REG; \
+            NEXT(); \
+        } \
+        REG = qjs_mk_f64((double)qjs_val_i32(REG) + (double)qjs_val_i32(tos)); \
+        vars[N] = REG; \
+        NEXT(); \
+    } \
+    if (LIKELY((qjs_tag_is_f64(t1) || t1 == QJS_TAG_INT) && \
+               (qjs_tag_is_f64(t2) || t2 == QJS_TAG_INT))) { \
+        double a = (t1 == QJS_TAG_INT) ? (double)qjs_val_i32(REG) : qjs_val_f64(REG); \
+        double b = (t2 == QJS_TAG_INT) ? (double)qjs_val_i32(tos) : qjs_val_f64(tos); \
+        REG = qjs_mk_f64(a + b); \
+        vars[N] = REG; \
+        NEXT(); \
+    } \
+    FLUSH_TOS(); \
+    if (UNLIKELY(HELPER_0(AddLocSlowFn)(ctx, sf, sp, N, uimm16_1()) < 0)) { \
+        SF_CUR_SP(sf) = sp - 1; \
+        return -1; \
+    } \
+    sp--; \
+    REG = vars[N]; \
+    NEXT(); \
+} \
+int64_t STENCIL_CC stencil_get_rloc##N##_field_mono_tos(STENCIL_ARGS) { \
+    if (LIKELY(qjs_val_is_obj(REG))) { \
+        void *p = qjs_val_ptr(REG); \
+        uint64_t sid = SHAPE_ID(OBJ_SHAPE(p)); \
+        if (LIKELY(sid == (uint64_t)IMM64_1())) { \
+            QjsJitVal val = OBJ_PROP(p)[uimm16_0()].value; \
+            dup_val_inline(val); \
+            NEXT_TOS(val); \
+        } \
+        QjsJitIc *ic = (QjsJitIc *)IMM64_0(); \
+        for (int k = 0; k < QJS_IC_SLOTS_JIT; k++) { \
+            QjsJitIcEntry *e = &ic->entries[k]; \
+            if (e->shape_id == sid && e->proto_epoch == 0) { \
+                QjsJitVal val = OBJ_PROP(p)[e->prop_idx].value; \
+                dup_val_inline(val); \
+                NEXT_TOS(val); \
+            } \
+        } \
+    } \
+    dup_val_inline(REG); \
+    sp[0] = REG; \
+    sp++; \
+    if (UNLIKELY(HELPER_0(FieldSlowFn)(ctx, sf, sp, (QjsJitIc *)IMM64_0()) < 0)) { \
+        SF_CUR_SP(sf) = sp; \
+        return -1; \
+    } \
+    QjsJitVal res = sp[-1]; \
+    sp--; \
+    NEXT_TOS(res); \
+} \
+int64_t STENCIL_CC stencil_get_rloc##N##_i32_add_tos(STENCIL_ARGS) { \
+    int32_t k = imm32_1(); \
+    if (LIKELY(qjs_val_is_i32(REG))) { \
+        int32_t res; \
+        if (LIKELY(!__builtin_add_overflow(qjs_val_i32(REG), k, &res))) { \
+            NEXT_TOS_I32(res); \
+        } \
+        NEXT_TOS_F64((double)qjs_val_i32(REG) + (double)k); \
+    } \
+    if (LIKELY(qjs_val_is_f64(REG))) { \
+        NEXT_TOS_F64(qjs_val_f64(REG) + (double)k); \
+    } \
+    dup_val_inline(REG); \
+    sp[0] = REG; \
+    sp[1] = qjs_mk_i32(k); \
+    sp += 2; \
+    if (UNLIKELY(HELPER_0(BinarySlowFn)(ctx, sf, sp, (uint32_t)IMM64_0()) < 0)) { \
+        SF_CUR_SP(sf) = sp - 2; \
+        return -1; \
+    } \
+    QjsJitVal res = sp[-2]; \
+    sp -= 2; \
+    NEXT_TOS(res); \
+}
+
+DEF_RLOC_STENCILS(0, rloc0)
+DEF_RLOC_STENCILS(1, rloc1)
+
+/* Type-specialized RC-free local access & branch stencils */
+
+int64_t STENCIL_CC stencil_get_loc_prim_tos(STENCIL_ARGS) {
+    NEXT_TOS(vars[uimm16_0()]);
+}
+
+int64_t STENCIL_CC stencil_put_loc_prim_tos(STENCIL_ARGS) {
+    vars[uimm16_0()] = tos;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_set_loc_prim_tos(STENCIL_ARGS) {
+    vars[uimm16_0()] = tos;
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_if_false_i32_tos(STENCIL_ARGS) {
+    if (qjs_val_i32(tos) == 0) {
+        TARGET();
+    }
+    NEXT();
+}
+
+int64_t STENCIL_CC stencil_if_true_i32_tos(STENCIL_ARGS) {
+    if (qjs_val_i32(tos) != 0) {
+        TARGET();
+    }
+    NEXT();
+}
+
+/* Type-specialized RHS-is-known-int32 binary TOS stencils (single tag check on LHS!) */
+
+int64_t STENCIL_CC stencil_add_rhs_i32_tos(STENCIL_ARGS) {
+    QjsJitVal lhs = sp[-1];
+    if (LIKELY(qjs_val_is_i32(lhs))) {
+        int32_t res;
+        sp--;
+        if (LIKELY(!__builtin_add_overflow(qjs_val_i32(lhs), qjs_val_i32(tos), &res))) {
+            NEXT_TOS_I32(res);
+        }
+        NEXT_TOS_F64((double)qjs_val_i32(lhs) + (double)qjs_val_i32(tos));
+    }
+    if (LIKELY(qjs_val_is_f64(lhs))) {
+        sp--;
+        NEXT_TOS_F64(qjs_val_f64(lhs) + (double)qjs_val_i32(tos));
+    }
+    FLUSH_TOS();
+    if (UNLIKELY(HELPER_0(BinarySlowFn)(ctx, sf, sp, uimm16_0()) < 0)) {
+        SF_CUR_SP(sf) = sp - 2;
+        return -1;
+    }
+    QjsJitVal res = sp[-2];
+    sp -= 2;
+    NEXT_TOS(res);
+}
+
+int64_t STENCIL_CC stencil_sub_rhs_i32_tos(STENCIL_ARGS) {
+    QjsJitVal lhs = sp[-1];
+    if (LIKELY(qjs_val_is_i32(lhs))) {
+        int32_t res;
+        sp--;
+        if (LIKELY(!__builtin_sub_overflow(qjs_val_i32(lhs), qjs_val_i32(tos), &res))) {
+            NEXT_TOS_I32(res);
+        }
+        NEXT_TOS_F64((double)qjs_val_i32(lhs) - (double)qjs_val_i32(tos));
+    }
+    if (LIKELY(qjs_val_is_f64(lhs))) {
+        sp--;
+        NEXT_TOS_F64(qjs_val_f64(lhs) - (double)qjs_val_i32(tos));
+    }
+    FLUSH_TOS();
+    if (UNLIKELY(HELPER_0(BinarySlowFn)(ctx, sf, sp, uimm16_0()) < 0)) {
+        SF_CUR_SP(sf) = sp - 2;
+        return -1;
+    }
+    QjsJitVal res = sp[-2];
+    sp -= 2;
+    NEXT_TOS(res);
+}
+
+#define DEF_BIT_RHS_I32_TOS(name, expr) \
+int64_t STENCIL_CC stencil_##name##_rhs_i32_tos(STENCIL_ARGS) { \
+    QjsJitVal lhs = sp[-1]; \
+    if (LIKELY(qjs_val_is_i32(lhs))) { \
+        int32_t a = qjs_val_i32(lhs), b = qjs_val_i32(tos); \
+        sp--; \
+        NEXT_TOS_I32(expr); \
+    } \
+    FLUSH_TOS(); \
+    if (UNLIKELY(HELPER_0(BinarySlowFn)(ctx, sf, sp, uimm16_0()) < 0)) { \
+        SF_CUR_SP(sf) = sp - 2; \
+        return -1; \
+    } \
+    QjsJitVal res = sp[-2]; \
+    sp -= 2; \
+    NEXT_TOS(res); \
+}
+
+DEF_BIT_RHS_I32_TOS(bit_and, (a & b))
+DEF_BIT_RHS_I32_TOS(bit_or,  (a | b))
+DEF_BIT_RHS_I32_TOS(bit_xor, (a ^ b))
+DEF_BIT_RHS_I32_TOS(shl,     (int32_t)((uint32_t)a << (b & 31)))
+DEF_BIT_RHS_I32_TOS(sar,     (a >> (b & 31)))
+
+#define DEF_CMP_RHS_I32_TOS(name, op) \
+int64_t STENCIL_CC stencil_##name##_rhs_i32_tos(STENCIL_ARGS) { \
+    QjsJitVal lhs = sp[-1]; \
+    if (LIKELY(qjs_val_is_i32(lhs))) { \
+        int b = (qjs_val_i32(lhs) op qjs_val_i32(tos)); \
+        sp--; \
+        NEXT_TOS(qjs_mk_bool(b)); \
+    } \
+    if (LIKELY(qjs_val_is_f64(lhs))) { \
+        int b = (qjs_val_f64(lhs) op (double)qjs_val_i32(tos)); \
+        sp--; \
+        NEXT_TOS(qjs_mk_bool(b)); \
+    } \
+    FLUSH_TOS(); \
+    if (UNLIKELY(HELPER_0(BinarySlowFn)(ctx, sf, sp, uimm16_0()) < 0)) { \
+        SF_CUR_SP(sf) = sp - 2; \
+        return -1; \
+    } \
+    QjsJitVal res = sp[-2]; \
+    sp -= 2; \
+    NEXT_TOS(res); \
+}
+
+DEF_CMP_RHS_I32_TOS(lt,  <)
+DEF_CMP_RHS_I32_TOS(lte, <=)
+DEF_CMP_RHS_I32_TOS(gt,  >)
+DEF_CMP_RHS_I32_TOS(gte, >=)
