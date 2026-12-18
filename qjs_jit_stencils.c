@@ -88,8 +88,17 @@ static inline uintptr_t sym64(void *sym) {
 #define TOS_VAL()   (tos)
 #define FLUSH_TOS() do { *sp++ = tos; } while (0)
 
+#define SF_PREV(sf)         (*(void **)((uint8_t *)(sf) + QJS_OFF_SF_PREV))
 #define SF_CUR_FUNC(sf)     (*(QjsJitVal *)((uint8_t *)(sf) + QJS_OFF_SF_CUR_FUNC))
+#define SF_ARG_BUF(sf)      (*(QjsJitVal **)((uint8_t *)(sf) + QJS_OFF_SF_ARG_BUF))
+#define SF_VAR_BUF(sf)      (*(QjsJitVal **)((uint8_t *)(sf) + QJS_OFF_SF_VAR_BUF))
+#define SF_VAR_REFS(sf)     (*(void ***)((uint8_t *)(sf) + QJS_OFF_SF_VAR_REFS))
+#define SF_CUR_PC(sf)       (*(void **)((uint8_t *)(sf) + QJS_OFF_SF_CUR_PC))
+#define SF_VAR_REF_CNT(sf)  (*(uint16_t *)((uint8_t *)(sf) + QJS_OFF_SF_VAR_REF_CNT))
+#define SF_ARG_CNT(sf)      (*(uint16_t *)((uint8_t *)(sf) + QJS_OFF_SF_ARG_CNT))
+#define SF_FLAGS_U16(sf)    (*(uint16_t *)((uint8_t *)(sf) + QJS_OFF_SF_STRICT))
 #define SF_CUR_SP(sf)       (*(QjsJitVal **)((uint8_t *)(sf) + QJS_OFF_SF_CUR_SP))
+#define SF_CUR_GC_OBJ(sf)   (*(void **)((uint8_t *)(sf) + QJS_OFF_SF_CUR_GC_OBJ))
 #define SF_JIT_RET(sf)      (*(QjsJitVal *)((uint8_t *)(sf) + QJS_OFF_SF_JIT_RET))
 #define SF_JIT_THIS(sf)     (*(QjsJitVal *)((uint8_t *)(sf) + QJS_OFF_SF_JIT_THIS))
 #define SF_JIT_VREFS(sf)    (*(void ***)((uint8_t *)(sf) + QJS_OFF_SF_JIT_VREFS))
@@ -105,6 +114,7 @@ static inline uintptr_t sym64(void *sym) {
 #define SHAPE_ID(sh)        (*(uint64_t *)((uint8_t *)(sh) + QJS_OFF_SHAPE_ID))
 
 #define BC_ARG_COUNT(bc)    (*(uint16_t *)((uint8_t *)(bc) + QJS_OFF_BC_ARG_COUNT))
+#define BC_VAR_COUNT(bc)    (*(uint16_t *)((uint8_t *)(bc) + QJS_OFF_BC_VAR_COUNT))
 #define BC_REALM(bc)        (*(void **)((uint8_t *)(bc) + QJS_OFF_BC_REALM))
 #define BC_CPOOL(bc)        (*(QjsJitVal **)((uint8_t *)(bc) + QJS_OFF_BC_CPOOL))
 #define BC_JIT_ENTRY(bc)    (*(void **)((uint8_t *)(bc) + QJS_OFF_BC_JIT_ENTRY))
@@ -1375,21 +1385,25 @@ int64_t STENCIL_CC stencil_call(STENCIL_ARGS) {
                        !(flags & QJS_JIT_FLAG_NEEDS_OBJ_THIS) &&
                        argc >= (uint32_t)BC_ARG_COUNT(bc) &&
                        BC_REALM(bc) == ctx)) {
-                uint8_t mini_sf[128];
+                uint8_t mini_sf[96];
                 QjsJitVal mini_stack[8];
+                uint32_t var_count = BC_VAR_COUNT(bc);
                 SF_CUR_FUNC(mini_sf) = func_obj;
-                uint64_t zero = 0;
-                __asm__("" : "+r"(zero));
                 SF_JIT_THIS(mini_sf) = QJS_VAL_UNDEFINED;
+                if (var_count > 0) mini_stack[0] = QJS_VAL_UNDEFINED;
+                if (var_count > 1) mini_stack[1] = QJS_VAL_UNDEFINED;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
+                    ctx, mini_sf, mini_stack + var_count, mini_stack, call_argv,
+                    BC_CPOOL(bc), 0, QJS_VAL_UNDEFINED, QJS_VAL_UNDEFINED);
                 FreeValFn f = HELPER_1(FreeValFn);
+                if (var_count > 0) free_val_inline(ctx, mini_stack[0], f);
+                if (var_count > 1) free_val_inline(ctx, mini_stack[1], f);
                 free_val_inline(ctx, func_obj, f);
                 for (uint32_t i = 0; i < argc; i++)
                     free_val_inline(ctx, call_argv[i], f);
                 if (UNLIKELY(res < 0)) {
                     QjsJitVal *end_sp = SF_CUR_SP(mini_sf);
-                    for (QjsJitVal *pv = mini_stack; pv < end_sp; pv++)
+                    for (QjsJitVal *pv = mini_stack + var_count; pv < end_sp; pv++)
                         free_val_inline(ctx, *pv, f);
                     SF_CUR_SP(sf) = sp - argc - 1;
                     return -1;
@@ -1422,20 +1436,26 @@ int64_t STENCIL_CC stencil_call_method(STENCIL_ARGS) {
                        argc >= (uint32_t)BC_ARG_COUNT(bc) &&
                        BC_REALM(bc) == ctx &&
                        (!(flags & QJS_JIT_FLAG_NEEDS_OBJ_THIS) || qjs_val_tag(this_obj) == QJS_TAG_OBJECT))) {
-                uint8_t mini_sf[128];
+                uint8_t mini_sf[96];
                 QjsJitVal mini_stack[8];
+                uint32_t var_count = BC_VAR_COUNT(bc);
                 SF_CUR_FUNC(mini_sf) = func_obj;
                 SF_JIT_THIS(mini_sf) = this_obj;
+                if (var_count > 0) mini_stack[0] = QJS_VAL_UNDEFINED;
+                if (var_count > 1) mini_stack[1] = QJS_VAL_UNDEFINED;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
+                    ctx, mini_sf, mini_stack + var_count, mini_stack, call_argv,
+                    BC_CPOOL(bc), 0, QJS_VAL_UNDEFINED, QJS_VAL_UNDEFINED);
                 FreeValFn f = HELPER_1(FreeValFn);
+                if (var_count > 0) free_val_inline(ctx, mini_stack[0], f);
+                if (var_count > 1) free_val_inline(ctx, mini_stack[1], f);
                 free_val_inline(ctx, this_obj, f);
                 free_val_inline(ctx, func_obj, f);
                 for (uint32_t i = 0; i < argc; i++)
                     free_val_inline(ctx, call_argv[i], f);
                 if (UNLIKELY(res < 0)) {
                     QjsJitVal *end_sp = SF_CUR_SP(mini_sf);
-                    for (QjsJitVal *pv = mini_stack; pv < end_sp; pv++)
+                    for (QjsJitVal *pv = mini_stack + var_count; pv < end_sp; pv++)
                         free_val_inline(ctx, *pv, f);
                     SF_CUR_SP(sf) = sp - argc - 2;
                     return -1;
@@ -3448,22 +3468,26 @@ int64_t STENCIL_CC stencil_call_tos(STENCIL_ARGS) {
                        !(flags & QJS_JIT_FLAG_NEEDS_OBJ_THIS) &&
                        argc >= (uint32_t)BC_ARG_COUNT(bc) &&
                        BC_REALM(bc) == ctx)) {
-                uint8_t mini_sf[128];
+                uint8_t mini_sf[96];
                 QjsJitVal mini_stack[8];
+                uint32_t var_count = BC_VAR_COUNT(bc);
                 SF_CUR_FUNC(mini_sf) = func_obj;
-                uint64_t zero = 0;
-                __asm__("" : "+r"(zero));
                 SF_JIT_THIS(mini_sf) = QJS_VAL_UNDEFINED;
+                if (var_count > 0) mini_stack[0] = QJS_VAL_UNDEFINED;
+                if (var_count > 1) mini_stack[1] = QJS_VAL_UNDEFINED;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
+                    ctx, mini_sf, mini_stack + var_count, mini_stack, call_argv,
+                    BC_CPOOL(bc), 0, QJS_VAL_UNDEFINED, QJS_VAL_UNDEFINED);
                 FreeValFn f = HELPER_1(FreeValFn);
+                if (var_count > 0) free_val_inline(ctx, mini_stack[0], f);
+                if (var_count > 1) free_val_inline(ctx, mini_stack[1], f);
                 free_val_inline(ctx, func_obj, f);
                 for (uint32_t i = 0; i < argc; i++)
                     free_val_inline(ctx, call_argv[i], f);
                 sp -= (argc + 1);
                 if (UNLIKELY(res < 0)) {
                     QjsJitVal *end_sp = SF_CUR_SP(mini_sf);
-                    for (QjsJitVal *pv = mini_stack; pv < end_sp; pv++)
+                    for (QjsJitVal *pv = mini_stack + var_count; pv < end_sp; pv++)
                         free_val_inline(ctx, *pv, f);
                     SF_CUR_SP(sf) = sp;
                     return -1;
@@ -3494,13 +3518,19 @@ int64_t STENCIL_CC stencil_call_method_tos(STENCIL_ARGS) {
                        argc >= (uint32_t)BC_ARG_COUNT(bc) &&
                        BC_REALM(bc) == ctx &&
                        (!(flags & QJS_JIT_FLAG_NEEDS_OBJ_THIS) || qjs_val_tag(this_obj) == QJS_TAG_OBJECT))) {
-                uint8_t mini_sf[128];
+                uint8_t mini_sf[96];
                 QjsJitVal mini_stack[8];
+                uint32_t var_count = BC_VAR_COUNT(bc);
                 SF_CUR_FUNC(mini_sf) = func_obj;
                 SF_JIT_THIS(mini_sf) = this_obj;
+                if (var_count > 0) mini_stack[0] = QJS_VAL_UNDEFINED;
+                if (var_count > 1) mini_stack[1] = QJS_VAL_UNDEFINED;
                 int64_t res = ((LeafEntryFn)BC_JIT_ENTRY(bc))(
-                    ctx, mini_sf, mini_stack, mini_stack, call_argv, BC_CPOOL(bc), 0, 0, 0);
+                    ctx, mini_sf, mini_stack + var_count, mini_stack, call_argv,
+                    BC_CPOOL(bc), 0, QJS_VAL_UNDEFINED, QJS_VAL_UNDEFINED);
                 FreeValFn f = HELPER_1(FreeValFn);
+                if (var_count > 0) free_val_inline(ctx, mini_stack[0], f);
+                if (var_count > 1) free_val_inline(ctx, mini_stack[1], f);
                 free_val_inline(ctx, this_obj, f);
                 free_val_inline(ctx, func_obj, f);
                 for (uint32_t i = 0; i < argc; i++)
@@ -3508,7 +3538,7 @@ int64_t STENCIL_CC stencil_call_method_tos(STENCIL_ARGS) {
                 sp -= (argc + 2);
                 if (UNLIKELY(res < 0)) {
                     QjsJitVal *end_sp = SF_CUR_SP(mini_sf);
-                    for (QjsJitVal *pv = mini_stack; pv < end_sp; pv++)
+                    for (QjsJitVal *pv = mini_stack + var_count; pv < end_sp; pv++)
                         free_val_inline(ctx, *pv, f);
                     SF_CUR_SP(sf) = sp;
                     return -1;

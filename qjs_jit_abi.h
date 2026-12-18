@@ -128,9 +128,17 @@ static inline QjsJitVal qjs_mk_f64(double d) {
 #define QJS_CLASS_FLOAT64_ARRAY     33
 
 /* Verified via _Static_assert in qjs_jit.h */
+#define QJS_OFF_SF_PREV         0
 #define QJS_OFF_SF_CUR_FUNC     8
+#define QJS_OFF_SF_ARG_BUF      16
+#define QJS_OFF_SF_VAR_BUF      24
+#define QJS_OFF_SF_VAR_REFS     32
 #define QJS_OFF_SF_CUR_PC       40
+#define QJS_OFF_SF_VAR_REF_CNT  48
+#define QJS_OFF_SF_ARG_CNT      50
+#define QJS_OFF_SF_STRICT       52
 #define QJS_OFF_SF_CUR_SP       56
+#define QJS_OFF_SF_CUR_GC_OBJ   64
 #define QJS_OFF_SF_JIT_RET      72
 #define QJS_OFF_SF_JIT_THIS     80
 #define QJS_OFF_SF_JIT_VREFS    88
@@ -149,6 +157,7 @@ static inline QjsJitVal qjs_mk_f64(double d) {
 #define QJS_OFF_OBJ_ARRAY_COUNT 64  /* u.array.count */
 
 #define QJS_OFF_BC_ARG_COUNT    56  /* uint16_t arg_count */
+#define QJS_OFF_BC_VAR_COUNT    58  /* uint16_t var_count */
 #define QJS_OFF_BC_REALM        72  /* JSContext *realm */
 #define QJS_OFF_BC_CPOOL        80  /* JSValue *cpool */
 #define QJS_OFF_BC_JIT_ENTRY    152 /* void *jit_entry */

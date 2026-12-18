@@ -30,10 +30,18 @@ _Static_assert(sizeof(JSValue) == sizeof(QjsJitVal), "JSValue size mismatch");
 _Static_assert(sizeof(JSProperty) == sizeof(QjsJitProp), "JSProperty size mismatch");
 _Static_assert(JS_TAG_FIRST == QJS_TAG_FIRST && JS_TAG_STRING == QJS_TAG_STRING && JS_TAG_SYMBOL == QJS_TAG_SYMBOL, "JS_TAG enum mismatch");
 _Static_assert(sizeof(QjsInlineCache) == sizeof(QjsJitIc), "QjsInlineCache size mismatch");
-_Static_assert(sizeof(JSStackFrame) <= 128, "JSStackFrame exceeds mini_sf size");
+_Static_assert(sizeof(JSStackFrame) == 96, "JSStackFrame size mismatch");
+_Static_assert(offsetof(JSStackFrame, prev_frame) == QJS_OFF_SF_PREV, "JSStackFrame.prev_frame offset mismatch");
 _Static_assert(offsetof(JSStackFrame, cur_func) == QJS_OFF_SF_CUR_FUNC, "JSStackFrame.cur_func offset mismatch");
+_Static_assert(offsetof(JSStackFrame, arg_buf) == QJS_OFF_SF_ARG_BUF, "JSStackFrame.arg_buf offset mismatch");
+_Static_assert(offsetof(JSStackFrame, var_buf) == QJS_OFF_SF_VAR_BUF, "JSStackFrame.var_buf offset mismatch");
+_Static_assert(offsetof(JSStackFrame, var_refs) == QJS_OFF_SF_VAR_REFS, "JSStackFrame.var_refs offset mismatch");
 _Static_assert(offsetof(JSStackFrame, cur_pc) == QJS_OFF_SF_CUR_PC, "JSStackFrame.cur_pc offset mismatch");
+_Static_assert(offsetof(JSStackFrame, var_ref_count) == QJS_OFF_SF_VAR_REF_CNT, "JSStackFrame.var_ref_count offset mismatch");
+_Static_assert(offsetof(JSStackFrame, arg_count) == QJS_OFF_SF_ARG_CNT, "JSStackFrame.arg_count offset mismatch");
+_Static_assert(offsetof(JSStackFrame, is_strict_mode) == QJS_OFF_SF_STRICT, "JSStackFrame.is_strict_mode offset mismatch");
 _Static_assert(offsetof(JSStackFrame, cur_sp) == QJS_OFF_SF_CUR_SP, "JSStackFrame.cur_sp offset mismatch");
+_Static_assert(offsetof(JSStackFrame, cur_gc_obj) == QJS_OFF_SF_CUR_GC_OBJ, "JSStackFrame.cur_gc_obj offset mismatch");
 _Static_assert(offsetof(JSStackFrame, jit_ret) == QJS_OFF_SF_JIT_RET, "JSStackFrame.jit_ret offset mismatch");
 _Static_assert(offsetof(JSStackFrame, jit_this) == QJS_OFF_SF_JIT_THIS, "JSStackFrame.jit_this offset mismatch");
 _Static_assert(offsetof(JSStackFrame, jit_var_refs) == QJS_OFF_SF_JIT_VREFS, "JSStackFrame.jit_var_refs offset mismatch");
@@ -43,6 +51,7 @@ _Static_assert(offsetof(JSObject, shape) == QJS_OFF_OBJ_SHAPE, "JSObject.shape o
 _Static_assert(offsetof(JSObject, prop) == QJS_OFF_OBJ_PROP, "JSObject.prop offset mismatch");
 _Static_assert(offsetof(JSObject, u.func.function_bytecode) == QJS_OFF_OBJ_FUNC_BC, "JSObject.u.func.function_bytecode offset mismatch");
 _Static_assert(offsetof(JSFunctionBytecode, arg_count) == QJS_OFF_BC_ARG_COUNT, "JSFunctionBytecode.arg_count offset mismatch");
+_Static_assert(offsetof(JSFunctionBytecode, var_count) == QJS_OFF_BC_VAR_COUNT, "JSFunctionBytecode.var_count offset mismatch");
 _Static_assert(offsetof(JSFunctionBytecode, realm) == QJS_OFF_BC_REALM, "JSFunctionBytecode.realm offset mismatch");
 _Static_assert(offsetof(JSFunctionBytecode, cpool) == QJS_OFF_BC_CPOOL, "JSFunctionBytecode.cpool offset mismatch");
 _Static_assert(offsetof(JSFunctionBytecode, jit_entry) == QJS_OFF_BC_JIT_ENTRY, "JSFunctionBytecode.jit_entry offset mismatch");
@@ -404,14 +413,69 @@ static int qjs_jit_h_typeof(JSContext *ctx, JSStackFrame *sf, JSValue *sp, uint3
     return 0;
 }
 
+static inline int qjs_jit_fast_call(JSContext *ctx, JSStackFrame *caller_sf,
+                                    JSValue func_obj, JSValue this_obj,
+                                    uint32_t argc, JSValue *call_argv,
+                                    JSValue *ret_out);
+
 static int qjs_jit_h_call_constructor(JSContext *ctx, JSStackFrame *sf, JSValue *sp,
                                       uint32_t argc, uint32_t pc_off)
 {
     JSValue *call_argv = sp - argc;
-    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
-    JSValue ret_val = JS_CallConstructorInternal(ctx, call_argv[-2], call_argv[-1],
-                                                 (int)argc, vc(call_argv), 0);
     JSRuntime *rt = ctx->rt;
+    JSValue func_obj = call_argv[-2];
+    JSValue new_target = call_argv[-1];
+    sf->cur_pc = qjs_jit_sf_b(sf)->byte_code_buf + pc_off;
+
+    /* Fast path: normal `new Foo(args...)` on compiled JS constructor with cached prop capacity */
+    if (likely(func_obj == new_target && JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT)) {
+        JSObject *fp = JS_VALUE_GET_OBJ(func_obj);
+        if (likely(fp->class_id == JS_CLASS_BYTECODE_FUNCTION && fp->is_constructor)) {
+            JSFunctionBytecode *b = fp->u.func.function_bytecode;
+            if (likely((b->jit_flags & QJS_JIT_FLAG_FAST_CALL) &&
+                       b->realm == ctx && (int)argc >= b->arg_count &&
+                       !b->is_derived_class_constructor && !b->need_home_object)) {
+                JSProperty *pr;
+                JSShapeProperty *prs = find_own_property(&pr, fp, JS_ATOM_prototype);
+                if (likely(prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+                           JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT)) {
+                    JSValue this_obj = JS_NewObjectProtoClass(ctx, pr->u.value, JS_CLASS_OBJECT);
+                    if (unlikely(JS_IsException(this_obj))) {
+                        for (int i = -2; i < (int)argc; i++) {
+                            if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
+                                JS_FreeValueRT(rt, call_argv[i]);
+                        }
+                        return -1;
+                    }
+                    JSValue ret_val = JS_UNDEFINED;
+                    int fc = qjs_jit_fast_call(ctx, sf, func_obj, this_obj, argc, call_argv, &ret_val);
+                    if (likely(fc <= 0)) {
+                        for (int i = -2; i < (int)argc; i++) {
+                            if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
+                                JS_FreeValueRT(rt, call_argv[i]);
+                        }
+                        if (unlikely(fc < 0)) {
+                            JS_FreeValueRT(rt, this_obj);
+                            return -1;
+                        }
+                        if (unlikely(JS_VALUE_GET_TAG(ret_val) == JS_TAG_OBJECT)) {
+                            JS_FreeValueRT(rt, this_obj);
+                            call_argv[-2] = ret_val;
+                        } else {
+                            if (JS_VALUE_HAS_REF_COUNT(ret_val))
+                                JS_FreeValueRT(rt, ret_val);
+                            call_argv[-2] = this_obj;
+                        }
+                        return 0;
+                    }
+                    JS_FreeValueRT(rt, this_obj);
+                }
+            }
+        }
+    }
+
+    JSValue ret_val = JS_CallConstructorInternal(ctx, func_obj, new_target,
+                                                 (int)argc, vc(call_argv), 0);
     for (int i = -2; i < (int)argc; i++) {
         if (JS_VALUE_HAS_REF_COUNT(call_argv[i]))
             JS_FreeValueRT(rt, call_argv[i]);
@@ -831,7 +895,24 @@ static int qjs_jit_h_array_from(JSContext *ctx, JSStackFrame *sf, JSValue *sp, u
 static int qjs_jit_h_define_field(JSContext *ctx, JSStackFrame *sf, JSValue *sp, uint32_t atom)
 {
     (void)sf;
-    int ret = JS_DefinePropertyValue(ctx, sp[-2], (JSAtom)atom, sp[-1],
+    JSValue obj = sp[-2];
+    if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        if (likely(!p->is_exotic && p->extensible)) {
+            JSProperty *pr;
+            JSShapeProperty *prs = find_own_property(&pr, p, (JSAtom)atom);
+            if (likely(!prs)) {
+                pr = add_property(ctx, p, (JSAtom)atom, JS_PROP_C_W_E);
+                if (unlikely(!pr)) {
+                    JS_FreeValue(ctx, sp[-1]);
+                    return -1;
+                }
+                pr->u.value = sp[-1];
+                return 0;
+            }
+        }
+    }
+    int ret = JS_DefinePropertyValue(ctx, obj, (JSAtom)atom, sp[-1],
                                      JS_PROP_C_W_E | JS_PROP_THROW);
     return (ret < 0) ? -1 : 0;
 }
@@ -1292,6 +1373,8 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
         p->desc = &desc_stencil_call;
         p->imm32_0 = (int32_t)(op - OP_call0);
         p->imm32_1 = (int32_t)p->next_pc_off;
+        p->imm64_0 = (uint64_t)(uintptr_t)&rt->current_stack_frame;
+        p->imm64_1 = (uint64_t)(uintptr_t)&rt->stack_limit;
         p->helper_0 = (void *)qjs_jit_h_call;
         p->helper_1 = (void *)qjs_jit_h_free_value;
         return;
@@ -1299,6 +1382,8 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
         p->desc = &desc_stencil_call;
         p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
         p->imm32_1 = (int32_t)p->next_pc_off;
+        p->imm64_0 = (uint64_t)(uintptr_t)&rt->current_stack_frame;
+        p->imm64_1 = (uint64_t)(uintptr_t)&rt->stack_limit;
         p->helper_0 = (void *)qjs_jit_h_call;
         p->helper_1 = (void *)qjs_jit_h_free_value;
         return;
@@ -1306,6 +1391,8 @@ static void qjs_jit_select_stencil(JSRuntime *rt, JSFunctionBytecode *b,
         p->desc = &desc_stencil_call_method;
         p->imm32_0 = (int32_t)get_u16(buf + pos + 1);
         p->imm32_1 = (int32_t)p->next_pc_off;
+        p->imm64_0 = (uint64_t)(uintptr_t)&rt->current_stack_frame;
+        p->imm64_1 = (uint64_t)(uintptr_t)&rt->stack_limit;
         p->helper_0 = (void *)qjs_jit_h_call_method;
         p->helper_1 = (void *)qjs_jit_h_free_value;
         return;
@@ -2540,7 +2627,7 @@ static void qjs_jit_compile_func(JSRuntime *rt, JSFunctionBytecode *b)
     bool can_fast_call = (b->func_kind == JS_FUNC_NORMAL &&
                           b->var_ref_count == 0 &&
                           (b->var_count + b->stack_size) <= 32);
-    bool can_leaf_call = (can_fast_call && b->var_count == 0 && b->stack_size <= 8);
+    bool can_leaf_call = (can_fast_call && b->var_count <= 2 && (b->var_count + b->stack_size) <= 8);
     bool needs_obj_this = false;
     for (int i = 0; i < n_plans; i++) {
         const QjsStencilDesc *d = plans[i].desc;
