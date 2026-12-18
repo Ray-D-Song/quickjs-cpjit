@@ -3377,6 +3377,8 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
     }
 }
 
+#include "lre_jit.h"
+
 /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
    starting position of the match and must be such as 0 <= cindex <=
    clen. */
@@ -3412,6 +3414,17 @@ int lre_exec(uint8_t **capture,
             cptr = (const uint8_t *)(p - 1);
         }
     }
+
+#if (defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))
+    if (cbuf_type == 0) {
+        int jret = lre_jit_exec(s, capture, bc_buf, cbuf, cindex, clen, cbuf_type);
+        if (jret != -2) {
+            if (s->stack_buf != s->static_stack_buf)
+                lre_realloc(s->opaque, s->stack_buf, 0);
+            return jret;
+        }
+    }
+#endif
 
     ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
 
