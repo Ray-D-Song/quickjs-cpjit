@@ -173,16 +173,26 @@ typedef uint32_t JSAtom;
 #ifndef JS_NAN_BOXING
 #if INTPTR_MAX < INT64_MAX
 #define JS_NAN_BOXING 1 /* Use NAN boxing for 32bit builds. */
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+#define JS_NAN_BOXING 2 /* Use 64-bit 48-bit-payload NaN boxing. */
 #endif
 #endif
 
 enum {
     /* all tags with a reference count are negative */
+#if defined(JS_NAN_BOXING) && JS_NAN_BOXING == 2
+    JS_TAG_FIRST       = -7, /* first negative tag (7 ref-counted tags: -7..-1) */
+    JS_TAG_BIG_INT     = -7,
+    JS_TAG_SYMBOL      = -6,
+    JS_TAG_STRING      = -5,
+    JS_TAG_STRING_ROPE = -4,
+#else
     JS_TAG_FIRST       = -9, /* first negative tag */
     JS_TAG_BIG_INT     = -9,
     JS_TAG_SYMBOL      = -8,
     JS_TAG_STRING      = -7,
     JS_TAG_STRING_ROPE = -6,
+#endif
     JS_TAG_MODULE      = -3, /* used internally */
     JS_TAG_FUNCTION_BYTECODE = -2, /* used internally */
     JS_TAG_OBJECT      = -1,
@@ -247,6 +257,72 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
     (void)&v;
     return false;
 }
+
+#elif defined(JS_NAN_BOXING) && JS_NAN_BOXING == 2
+
+typedef uint64_t JSValue;
+
+/*
+ * 64-bit Offset-Shifted NaN-boxing (48-bit canonical user-space pointers):
+ * - Immediate tags ( 0..+7): top16 = 0x0000..0x0007 (JS_TAG_INT == 0 -> zero-extended uint32!)
+ * - Ref-counted tags (-7..-1): top16 = 0xFFF9..0xFFFF (payload = 48-bit pointer)
+ * - IEEE-754 double: stored as u64 + (0x0008ULL << 48), top16 in [0x0008 .. 0xFFF8]
+ *   (canonical NaN 0x7FF8... -> 0x8000_0000_0000_0000)
+ */
+#define JS_FLOAT64_TAG_ADDEND_64 (0x0008ULL << 48)
+#define JS_PTR_MASK_64           0x0000FFFFFFFFFFFFULL
+
+#define JS_VALUE_GET_TAG(v)  ((int)((int64_t)(v) >> 48))
+#define JS_VALUE_GET_INT(v)  ((int)(v))
+#define JS_VALUE_GET_BOOL(v) ((int)(v))
+#define JS_VALUE_GET_SHORT_BIG_INT(v) ((int)(v))
+#define JS_VALUE_GET_PTR(v)  ((void *)(uintptr_t)((v) & JS_PTR_MASK_64))
+
+#define JS_MKVAL(tag, val)   (((uint64_t)(uint16_t)(int16_t)(tag) << 48) | (uint32_t)(val))
+#define JS_MKPTR(tag, ptr)   (((uint64_t)(uint16_t)(int16_t)(tag) << 48) | ((uintptr_t)(ptr) & JS_PTR_MASK_64))
+
+#define JS_NAN               (0x7ff8000000000000ULL + JS_FLOAT64_TAG_ADDEND_64)
+
+static inline double JS_VALUE_GET_FLOAT64(JSValue v)
+{
+    union {
+        JSValue v;
+        double d;
+    } u;
+    u.v = v - JS_FLOAT64_TAG_ADDEND_64;
+    return u.d;
+}
+
+static inline JSValue __JS_NewFloat64(double d)
+{
+    union {
+        double d;
+        uint64_t u64;
+    } u;
+    u.d = d;
+    /* normalize NaN */
+    if ((u.u64 & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL)
+        return JS_NAN;
+    return u.u64 + JS_FLOAT64_TAG_ADDEND_64;
+}
+
+#define JS_TAG_IS_FLOAT64(tag) ((unsigned)((tag) - JS_TAG_FIRST) >= (unsigned)(JS_TAG_FLOAT64 - JS_TAG_FIRST))
+
+/* same as JS_VALUE_GET_TAG, but return JS_TAG_FLOAT64 with NaN boxing */
+static inline int JS_VALUE_GET_NORM_TAG(JSValue v)
+{
+    int tag = JS_VALUE_GET_TAG(v);
+    if (JS_TAG_IS_FLOAT64(tag))
+        return JS_TAG_FLOAT64;
+    return tag;
+}
+
+static inline bool JS_VALUE_IS_NAN(JSValue v)
+{
+    return v == JS_NAN;
+}
+
+#define JS_VALUE_HAS_REF_COUNT(v) ((unsigned)(JS_VALUE_GET_TAG(v) - JS_TAG_FIRST) < (unsigned)(-JS_TAG_FIRST))
 
 #elif defined(JS_NAN_BOXING) && JS_NAN_BOXING
 
@@ -397,7 +473,9 @@ static inline bool JS_VALUE_IS_NAN(JSValue v)
 #define JS_VALUE_IS_BOTH_INT(v1, v2) ((JS_VALUE_GET_TAG(v1) | JS_VALUE_GET_TAG(v2)) == 0)
 #define JS_VALUE_IS_BOTH_FLOAT(v1, v2) (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v1)) && JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v2)))
 
+#ifndef JS_VALUE_HAS_REF_COUNT
 #define JS_VALUE_HAS_REF_COUNT(v) ((unsigned)JS_VALUE_GET_TAG(v) >= (unsigned)JS_TAG_FIRST)
+#endif
 
 /* special values */
 #define JS_NULL      JS_MKVAL(JS_TAG_NULL, 0)

@@ -4,26 +4,121 @@
 #include <stdint.h>
 #include <stddef.h>
 
-/* 64-bit QuickJS-NG JSValue layout (!JS_NAN_BOXING) */
-typedef struct QjsJitVal {
-    union {
-        int32_t int32;
-        double float64;
-        void *ptr;
-        uint64_t u64;
-    } u;
-    int64_t tag;
-} QjsJitVal;
+/*
+ * 64-bit Offset-Shifted NaN-boxed JSValue layout (JS_NAN_BOXING == 2):
+ * - Immediate tags ( 0..+7): top16 = 0x0000..0x0007 (QJS_TAG_INT == 0 -> bare uint32!)
+ * - Ref-counted tags (-7..-1): top16 = 0xFFF9..0xFFFF (payload = 48-bit pointer)
+ * - IEEE-754 double: u64 + (0x0008ULL << 48), top16 in [0x0008 .. 0xFFF8]
+ */
+typedef uint64_t QjsJitVal;
 
-#define QJS_TAG_SYMBOL      (-8)
-#define QJS_TAG_STRING      (-7)
-#define QJS_TAG_OBJECT      (-1)
-#define QJS_TAG_INT         0
-#define QJS_TAG_BOOL        1
-#define QJS_TAG_NULL        2
-#define QJS_TAG_UNDEFINED   3
-#define QJS_TAG_EXCEPTION   6
-#define QJS_TAG_FLOAT64     8
+typedef struct QjsJitProp {
+    QjsJitVal value;
+    uint64_t _pad; /* sizeof(JSProperty) == 16 on 64-bit */
+} QjsJitProp;
+
+#define QJS_FLOAT64_ADDEND_64   (0x0008ULL << 48)
+#define QJS_PTR_MASK_64         0x0000FFFFFFFFFFFFULL
+#define QJS_NAN_BITS            (0x7ff8000000000000ULL + QJS_FLOAT64_ADDEND_64)
+
+#define QJS_TAG_FIRST           (-7)
+#define QJS_TAG_BIG_INT         (-7)
+#define QJS_TAG_SYMBOL          (-6)
+#define QJS_TAG_STRING          (-5)
+#define QJS_TAG_STRING_ROPE     (-4)
+#define QJS_TAG_MODULE          (-3)
+#define QJS_TAG_FUNCTION_BC     (-2)
+#define QJS_TAG_OBJECT          (-1)
+#define QJS_TAG_INT             0
+#define QJS_TAG_BOOL            1
+#define QJS_TAG_NULL            2
+#define QJS_TAG_UNDEFINED       3
+#define QJS_TAG_UNINITIALIZED   4
+#define QJS_TAG_CATCH_OFFSET    5
+#define QJS_TAG_EXCEPTION       6
+#define QJS_TAG_SHORT_BIG_INT   7
+#define QJS_TAG_FLOAT64         8
+
+#define QJS_VAL_FALSE           (((uint64_t)QJS_TAG_BOOL << 48) | 0u)
+#define QJS_VAL_TRUE            (((uint64_t)QJS_TAG_BOOL << 48) | 1u)
+#define QJS_VAL_NULL            ((uint64_t)QJS_TAG_NULL << 48)
+#define QJS_VAL_UNDEFINED       ((uint64_t)QJS_TAG_UNDEFINED << 48)
+#define QJS_VAL_UNINITIALIZED   ((uint64_t)QJS_TAG_UNINITIALIZED << 48)
+#define QJS_VAL_EXCEPTION       ((uint64_t)QJS_TAG_EXCEPTION << 48)
+
+static inline int64_t qjs_val_tag(QjsJitVal v) {
+    return (int64_t)v >> 48;
+}
+
+static inline int qjs_tag_is_f64(int64_t tag) {
+    return (uint32_t)((int32_t)tag - QJS_TAG_FIRST) >= (uint32_t)(QJS_TAG_FLOAT64 - QJS_TAG_FIRST);
+}
+
+static inline int qjs_val_is_f64(QjsJitVal v) {
+    return qjs_tag_is_f64(qjs_val_tag(v));
+}
+
+static inline int qjs_val_is_i32(QjsJitVal v) {
+    return (v >> 48) == 0;
+}
+
+static inline int qjs_val_is_num(QjsJitVal v) {
+    int64_t t = qjs_val_tag(v);
+    return t == 0 || qjs_tag_is_f64(t);
+}
+
+static inline int qjs_val_is_obj(QjsJitVal v) {
+    return qjs_val_tag(v) == QJS_TAG_OBJECT;
+}
+
+static inline int qjs_val_has_rc(QjsJitVal v) {
+    return (uint32_t)((int32_t)qjs_val_tag(v) - QJS_TAG_FIRST) < (uint32_t)(-QJS_TAG_FIRST);
+}
+
+static inline int32_t qjs_val_i32(QjsJitVal v) {
+    return (int32_t)v;
+}
+
+static inline void *qjs_val_ptr(QjsJitVal v) {
+    return (void *)(uintptr_t)(v & QJS_PTR_MASK_64);
+}
+
+static inline double qjs_val_f64(QjsJitVal v) {
+    union { uint64_t u; double d; } x;
+    x.u = v - QJS_FLOAT64_ADDEND_64;
+    return x.d;
+}
+
+static inline double qjs_val_to_f64(QjsJitVal v) {
+    if (qjs_val_is_i32(v))
+        return (double)(int32_t)v;
+    return qjs_val_f64(v);
+}
+
+static inline QjsJitVal qjs_mk_val(int tag, uint32_t payload) {
+    return ((uint64_t)(uint16_t)(int16_t)tag << 48) | payload;
+}
+
+static inline QjsJitVal qjs_mk_i32(int32_t x) {
+    return (uint64_t)(uint32_t)x;
+}
+
+static inline QjsJitVal qjs_mk_bool(int b) {
+    return ((uint64_t)QJS_TAG_BOOL << 48) | (uint32_t)(b ? 1u : 0u);
+}
+
+static inline QjsJitVal qjs_mk_ptr(int tag, void *ptr) {
+    return ((uint64_t)(uint16_t)(int16_t)tag << 48) |
+           ((uintptr_t)ptr & QJS_PTR_MASK_64);
+}
+
+static inline QjsJitVal qjs_mk_f64(double d) {
+    union { double d; uint64_t u; } x;
+    x.d = d;
+    if ((x.u & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL)
+        return QJS_NAN_BITS;
+    return x.u + QJS_FLOAT64_ADDEND_64;
+}
 
 #define QJS_CLASS_ARRAY             2
 #define QJS_CLASS_BYTECODE_FUNCTION 13
@@ -34,11 +129,11 @@ typedef struct QjsJitVal {
 
 /* Verified via _Static_assert in qjs_jit.h */
 #define QJS_OFF_SF_CUR_FUNC     8
-#define QJS_OFF_SF_CUR_PC       48
-#define QJS_OFF_SF_CUR_SP       64
-#define QJS_OFF_SF_JIT_RET      80
-#define QJS_OFF_SF_JIT_THIS     96
-#define QJS_OFF_SF_JIT_VREFS    112
+#define QJS_OFF_SF_CUR_PC       40
+#define QJS_OFF_SF_CUR_SP       56
+#define QJS_OFF_SF_JIT_RET      72
+#define QJS_OFF_SF_JIT_THIS     80
+#define QJS_OFF_SF_JIT_VREFS    88
 
 #define QJS_OFF_VR_PVALUE       24  /* JSVarRef.pvalue */
 
@@ -158,4 +253,4 @@ enum QjsJitHelperId {
     QJS_H_COUNT
 };
 
-#endif /* QJS_JIT_ABI_H */
+#endif

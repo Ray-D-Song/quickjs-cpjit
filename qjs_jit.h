@@ -27,6 +27,8 @@
 /* Compile-time ABI layout verification against quickjs.c structs */
 _Static_assert((int)offsetof(JSMallocBlockHeader, ref_count) - (int)offsetof(JSMallocBlockHeader, user_data) == QJS_OFF_REF_COUNT, "JSMallocBlockHeader.ref_count offset mismatch");
 _Static_assert(sizeof(JSValue) == sizeof(QjsJitVal), "JSValue size mismatch");
+_Static_assert(sizeof(JSProperty) == sizeof(QjsJitProp), "JSProperty size mismatch");
+_Static_assert(JS_TAG_FIRST == QJS_TAG_FIRST && JS_TAG_STRING == QJS_TAG_STRING && JS_TAG_SYMBOL == QJS_TAG_SYMBOL, "JS_TAG enum mismatch");
 _Static_assert(sizeof(QjsInlineCache) == sizeof(QjsJitIc), "QjsInlineCache size mismatch");
 _Static_assert(sizeof(JSStackFrame) <= 128, "JSStackFrame exceeds mini_sf size");
 _Static_assert(offsetof(JSStackFrame, cur_func) == QJS_OFF_SF_CUR_FUNC, "JSStackFrame.cur_func offset mismatch");
